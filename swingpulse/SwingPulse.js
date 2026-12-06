@@ -280,7 +280,7 @@ function combineBooks(us, il, rate, display = "ILS") {
 // SwingPulse.jsx
 import { Component, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-var APP_VERSION = "6.8.0";
+var APP_VERSION = "6.9.0";
 var APP_ENGINE = "Gemini Core";
 function resolveApiBase() {
   if (typeof window === "undefined" || !window.location) return "http://localhost:5001";
@@ -319,7 +319,11 @@ var DEFAULT_SETTINGS = {
   marketHoursOnly: true,
   alertTypes: { sell: true, trim: true, buy: true, change: true },
   minAllocationPct: 0,
-  browserNotifications: false
+  browserNotifications: false,
+  strategy: "swing",
+  tradeApproval: "manual",
+  maxOrderUsd: 1e3,
+  maxDailyUsd: 3e3
 };
 var ACTIONS = {
   ADD: { badge: "קנה עוד", detail: "חיזוק פוזיציה", tone: "green", rank: 3, kind: "buy" },
@@ -1161,7 +1165,8 @@ var ICON_PATHS = {
   user: "M20 21a8 8 0 0 0-16 0M12 13a5 5 0 1 0 0-10 5 5 0 0 0 0 10Z",
   sheet: "M4 3h16v18H4zM4 9h16M4 15h16M10 3v18",
   key: "M15 7a4 4 0 1 1-3.9 4.9L3 20v-3h3v-3h3l1.1-1.1A4 4 0 0 1 15 7Zm1.5 1.5h.01",
-  send: "M3 12h13M10 5l-7 7 7 7"
+  send: "M3 12h13M10 5l-7 7 7 7",
+  target: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM12 12h.01"
 };
 function Icon({ name, className = "h-4 w-4", spin = false }) {
   return /* @__PURE__ */ jsx(
@@ -4602,9 +4607,213 @@ function AnalystPanel({ ticker, mode, position, demoStats, onDemoApplied }) {
     ] })
   ] });
 }
+var STRATEGY_CARDS = [
+  { id: "swing", name: "סווינג מאוזן", how: "ברירת המחדל: מחזיקים 2-4 שבועות, סטופ נגרר ויעד לכל מניה." },
+  { id: "grok", name: "בסגנון Grok", how: "מומנטום אגרסיבי: מחזקים מובילים, חותכים מהר מניות שנופלות מתחת לממוצע 50, סטופים צמודים (6-8%). Grok 4.20 היה המודל היחיד שהרוויח בתחרות המניות Alpha Arena 1.5 (שבועיים, סוף 2025)." },
+  { id: "claude", name: "בסגנון Claude", how: "תרחישים: לכל מניה תרחיש שורי ודובי ותנאי יציאה מוגדר מראש. מעדיף להקטין ולא לצאת לגמרי, סטופים רחבים (10-12%), פחות שינויים. בתחרויות המסחר הפומביות Claude הפסיד." },
+  { id: "trend", name: "כלל מגמה", how: "מחזיקים רק מניות מעל המגמה הארוכה. הכלל הפשוט שהגן הכי טוב בירידה של נובמבר 2026." },
+  { id: "monthly", name: "בדיקה חודשית רגועה", how: "משנים רק בתזוזה גדולה: מעל 7% מתחת לשיא ומתחת לממוצע 50. בלי מסחר יומי." }
+];
+var ACTION_HE = { ADD: "לחזק", HOLD: "להחזיק", TRIM: "להקטין", TAKE_PROFIT: "לממש", CUT_LOSS: "לחתוך" };
+var pctCls = (v) => v == null ? "" : v > 0 ? "text-[color:var(--up)]" : v < 0 ? "text-[color:var(--down)]" : "";
+var shortDate = (d) => validDate(d) ? new Intl.DateTimeFormat("he-IL", { timeZone: TZ, day: "numeric", month: "numeric" }).format(new Date(d)) : "—";
+var pctTxt = (v) => v == null ? "—" : `${v > 0 ? "+" : ""}${v}%`;
+function StrategiesTab({ settings, setSettings, mode, canRun }) {
+  const [track, setTrack] = useState({ busy: false, data: null, error: "" });
+  const [bt, setBt] = useState({ busy: false, data: null, error: "" });
+  const loadTrack = useCallback(() => {
+    if (!canRun) return;
+    setTrack((t2) => ({ ...t2, busy: true, error: "" }));
+    rpc("trackRecord").then((d) => setTrack({ busy: false, data: d, error: "" }), (e) => setTrack({ busy: false, data: null, error: e.message }));
+  }, [canRun]);
+  useEffect(() => {
+    loadTrack();
+  }, [loadTrack]);
+  const runBt = () => {
+    setBt({ busy: true, data: null, error: "" });
+    rpc("backtest", mode).then((d) => setBt({ busy: false, data: d, error: d.error || "" }), (e) => setBt({ busy: false, data: null, error: e.message }));
+  };
+  const set = (patch) => setSettings((s) => ({ ...s, ...patch }));
+  const card = "rounded-3xl border border-[color:var(--line)] bg-[color:var(--card)] p-5";
+  const t = track.data;
+  const best = bt.data?.rules ? Object.entries(bt.data.rules).sort((a, b) => b[1].ret - a[1].ret)[0]?.[0] : null;
+  return /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-5", children: [
+    /* @__PURE__ */ jsxs("section", { className: card, children: [
+      /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2", children: [
+        /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "מדד אמינות: האפליקציה מול S&P 500" }),
+        /* @__PURE__ */ jsx("button", { type: "button", onClick: loadTrack, disabled: track.busy || !canRun, "aria-label": "רענון", className: "ms-auto grid h-9 w-9 place-items-center rounded-xl border border-[color:var(--line-2)] disabled:opacity-40", children: /* @__PURE__ */ jsx(Icon, { name: "refresh", spin: track.busy }) })
+      ] }),
+      /* @__PURE__ */ jsxs("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: [
+        "כל המלצה נשמרת עם המחיר ושער ה-SPY באותו רגע. אחרי שבוע ועד ",
+        t?.horizon || 28,
+        " יום בודקים: האם לפעול לפיה היה טוב יותר מלהחזיק את המדד."
+      ] }),
+      !canRun ? /* @__PURE__ */ jsx("p", { className: "mt-3 text-sm text-[color:var(--fg-3)]", children: "זמין עם חשבון מחובר." }) : track.error ? /* @__PURE__ */ jsx("p", { className: "mt-3 text-sm text-[color:var(--down)]", children: track.error }) : t ? /* @__PURE__ */ jsxs(Fragment, { children: [
+        /* @__PURE__ */ jsx("p", { className: "mt-3 font-semibold", children: t.verdict }),
+        /* @__PURE__ */ jsxs("div", { className: "mt-3 grid grid-cols-3 gap-2 text-center", children: [
+          /* @__PURE__ */ jsxs("div", { className: "rounded-2xl bg-[color:var(--inset)] p-3", children: [
+            /* @__PURE__ */ jsx("div", { className: "text-xs text-[color:var(--fg-3)]", children: "המלצות שנבדקו" }),
+            /* @__PURE__ */ jsx("b", { className: "text-xl tabular-nums", children: t.all.n })
+          ] }),
+          /* @__PURE__ */ jsxs("div", { className: "rounded-2xl bg-[color:var(--inset)] p-3", children: [
+            /* @__PURE__ */ jsx("div", { className: "text-xs text-[color:var(--fg-3)]", children: "פגיעה" }),
+            /* @__PURE__ */ jsx("b", { className: "text-xl tabular-nums", children: t.all.hit == null ? "—" : `${t.all.hit}%` })
+          ] }),
+          /* @__PURE__ */ jsxs("div", { className: "rounded-2xl bg-[color:var(--inset)] p-3", children: [
+            /* @__PURE__ */ jsx("div", { className: "text-xs text-[color:var(--fg-3)]", children: "יתרון ממוצע" }),
+            /* @__PURE__ */ jsx("b", { className: `text-xl tabular-nums ${pctCls(t.all.edge)}`, dir: "ltr", children: pctTxt(t.all.edge) })
+          ] })
+        ] }),
+        t.byStrategy && Object.keys(t.byStrategy).length > 1 && /* @__PURE__ */ jsx("ul", { className: "mt-3 text-sm", children: Object.entries(t.byStrategy).map(([k, v]) => /* @__PURE__ */ jsxs("li", { className: "flex justify-between border-b border-[color:var(--line-soft)] py-1.5 last:border-0", children: [
+          /* @__PURE__ */ jsx("span", { children: STRATEGY_CARDS.find((x) => x.id === k)?.name || k }),
+          /* @__PURE__ */ jsxs("span", { className: "tabular-nums", children: [
+            v.n,
+            " · ",
+            /* @__PURE__ */ jsx("span", { className: pctCls(v.edge), dir: "ltr", children: pctTxt(v.edge) })
+          ] })
+        ] }, k)) }),
+        t.recent?.length > 0 && /* @__PURE__ */ jsx("ul", { className: "mt-3 text-sm", children: t.recent.map((x) => /* @__PURE__ */ jsxs("li", { className: "flex items-center gap-2 border-b border-[color:var(--line-soft)] py-1.5 last:border-0", children: [
+          /* @__PURE__ */ jsx("span", { className: "w-20 text-xs tabular-nums text-[color:var(--fg-3)]", children: shortDate(x.at) }),
+          /* @__PURE__ */ jsx("b", { dir: "ltr", children: x.t }),
+          /* @__PURE__ */ jsx("span", { className: "text-[color:var(--fg-3)]", children: ACTION_HE[x.a] || x.a }),
+          /* @__PURE__ */ jsxs("span", { className: "ms-auto text-xs tabular-nums text-[color:var(--fg-3)]", dir: "ltr", children: [
+            pctTxt(x.r),
+            " / SPY ",
+            pctTxt(x.br)
+          ] }),
+          /* @__PURE__ */ jsx("b", { className: `w-14 text-left tabular-nums ${pctCls(x.edge)}`, dir: "ltr", children: pctTxt(x.edge) })
+        ] }, x.at + x.t)) }),
+        t.since && /* @__PURE__ */ jsxs("p", { className: "mt-2 text-xs text-[color:var(--fg-4)]", children: [
+          "נאסף מאז ",
+          shortDate(t.since),
+          ". מניות תל אביב לא נמדדות מול SPY."
+        ] })
+      ] }) : /* @__PURE__ */ jsx("p", { className: "mt-3 text-sm text-[color:var(--fg-3)]", children: "טוען…" })
+    ] }),
+    /* @__PURE__ */ jsxs("section", { className: card, children: [
+      /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "בדיקה לאחור: שנה אחרונה על התיק שלך" }),
+      /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: "אותן מניות שמוחזקות היום, משקל שווה, מול SPY. כוללת את הירידה של מרץ (מלחמה באיראן) ואת הירידה של אוקטובר-נובמבר (מכירת AI)." }),
+      /* @__PURE__ */ jsxs("button", { type: "button", onClick: runBt, disabled: bt.busy || !canRun, className: "mt-3 flex min-h-11 items-center gap-2 rounded-xl bg-[color:var(--inverse)] px-4 font-semibold text-[color:var(--inverse-fg)] disabled:opacity-40", children: [
+        /* @__PURE__ */ jsx(Icon, { name: "refresh", spin: bt.busy }),
+        " ",
+        bt.busy ? "מחשב…" : bt.data ? "להריץ שוב" : "להריץ בדיקה"
+      ] }),
+      bt.error && /* @__PURE__ */ jsx("p", { className: "mt-3 text-sm text-[color:var(--down)]", children: bt.error }),
+      bt.data?.rules && /* @__PURE__ */ jsxs(Fragment, { children: [
+        /* @__PURE__ */ jsxs("table", { className: "mt-4 w-full text-sm", children: [
+          /* @__PURE__ */ jsx("thead", { children: /* @__PURE__ */ jsxs("tr", { className: "text-xs text-[color:var(--fg-3)]", children: [
+            /* @__PURE__ */ jsx("th", { className: "py-1 text-start font-normal", children: "שיטה" }),
+            /* @__PURE__ */ jsx("th", { className: "font-normal", children: "תשואה" }),
+            /* @__PURE__ */ jsx("th", { className: "font-normal", children: "ירידה מקס׳" }),
+            /* @__PURE__ */ jsx("th", { className: "font-normal", children: "עסקאות" })
+          ] }) }),
+          /* @__PURE__ */ jsx("tbody", { children: [...Object.entries(bt.data.rules), ["bench", bt.data.bench], ["benchTrend", bt.data.benchTrend]].map(([k, r]) => r && /* @__PURE__ */ jsxs("tr", { className: `border-t border-[color:var(--line-soft)] ${k.startsWith("bench") ? "text-[color:var(--fg-3)]" : ""}`, children: [
+            /* @__PURE__ */ jsxs("td", { className: "py-2", children: [
+              r.name,
+              k === best && /* @__PURE__ */ jsx("span", { className: "ms-1.5 rounded-md bg-[color:var(--accent-bg)] px-1.5 text-[11px] text-[color:var(--accent)]", children: "הכי טוב" })
+            ] }),
+            /* @__PURE__ */ jsx("td", { className: `text-center tabular-nums ${pctCls(r.ret)}`, dir: "ltr", children: pctTxt(r.ret) }),
+            /* @__PURE__ */ jsxs("td", { className: "text-center tabular-nums text-[color:var(--down)]", dir: "ltr", children: [
+              r.maxDD,
+              "%"
+            ] }),
+            /* @__PURE__ */ jsx("td", { className: "text-center tabular-nums", children: r.trades })
+          ] }, k)) })
+        ] }),
+        /* @__PURE__ */ jsxs("p", { className: "mt-2 text-xs text-[color:var(--fg-4)]", children: [
+          "מ-",
+          bt.data.from,
+          ", ",
+          bt.data.stocks,
+          " מניות",
+          bt.data.skipped?.length ? `, בלי ${bt.data.skipped.join(", ")} (פחות משנה של נתונים)` : "",
+          ". בלי עמלות ומס. הטיה: בודקים מניות שבחרת היום, אז קנה-והחזק נראה טוב מהמציאות. שנה אחת היא מדגם קטן."
+        ] })
+      ] })
+    ] }),
+    /* @__PURE__ */ jsxs("section", { className: card, children: [
+      /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "אסטרטגיות קנייה ומכירה" }),
+      /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: "הסגנון שבו ה-AI כותב את ההמלצות מהסריקה הבאה. המנוע הוא Gemini שעובד בסגנון שנבחר, לא Grok או Claude עצמם. מדד האמינות שומר לכל המלצה את הסגנון, כך שאפשר להשוות." }),
+      /* @__PURE__ */ jsx("div", { className: "mt-3 grid gap-2 sm:grid-cols-2", children: STRATEGY_CARDS.map((x) => /* @__PURE__ */ jsxs(
+        "button",
+        {
+          type: "button",
+          onClick: () => set({ strategy: x.id }),
+          "aria-pressed": settings.strategy === x.id,
+          className: `rounded-2xl border p-4 text-start transition ${settings.strategy === x.id ? "border-[color:var(--accent)] bg-[color:var(--accent-bg)]" : "border-[color:var(--line-2)] hover:bg-[color:var(--tint)]"}`,
+          children: [
+            /* @__PURE__ */ jsx("b", { children: x.name }),
+            /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: x.how })
+          ]
+        },
+        x.id
+      )) })
+    ] }),
+    /* @__PURE__ */ jsxs("section", { className: card, children: [
+      /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "Interactive Brokers" }),
+      /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: "עוד לא מחובר. קריאת התיק תהיה דרך Flex (בלי שרת נוסף). ביצוע פקודות דורש שער קטן שרץ כל הזמן (שרת זול או Raspberry Pi) ואישור 2FA בטלפון פעם ביום. מתחילים בחשבון Paper." }),
+      /* @__PURE__ */ jsxs("div", { className: "mt-3 flex flex-col gap-2", children: [
+        /* @__PURE__ */ jsx("span", { className: "text-sm font-semibold", children: "אישור פקודות" }),
+        /* @__PURE__ */ jsx("div", { className: "grid grid-cols-2 gap-2", children: [["manual", "אישור על כל פקודה", "התראה לטלפון, ואתה מאשר או דוחה"], ["auto", "אישור אוטומטי", "רק בתוך התקרות שלמטה"]].map(([id, name, sub]) => /* @__PURE__ */ jsxs(
+          "button",
+          {
+            type: "button",
+            onClick: () => set({ tradeApproval: id }),
+            "aria-pressed": settings.tradeApproval === id,
+            className: `rounded-2xl border p-3 text-start ${settings.tradeApproval === id ? "border-[color:var(--accent)] bg-[color:var(--accent-bg)]" : "border-[color:var(--line-2)]"}`,
+            children: [
+              /* @__PURE__ */ jsx("b", { className: "text-sm", children: name }),
+              /* @__PURE__ */ jsx("p", { className: "text-xs text-[color:var(--fg-3)]", children: sub })
+            ]
+          },
+          id
+        )) }),
+        /* @__PURE__ */ jsx("div", { className: "grid grid-cols-2 gap-2", children: [["maxOrderUsd", "תקרה לפקודה ($)"], ["maxDailyUsd", "תקרה ליום ($)"]].map(([k, label]) => /* @__PURE__ */ jsxs("label", { className: "flex flex-col gap-1 text-xs text-[color:var(--fg-3)]", children: [
+          label,
+          /* @__PURE__ */ jsx(
+            "input",
+            {
+              type: "number",
+              inputMode: "numeric",
+              min: "0",
+              step: "100",
+              value: settings[k] ?? "",
+              dir: "ltr",
+              onChange: (e) => set({ [k]: Math.max(0, Number(e.target.value) || 0) }),
+              className: "min-h-11 rounded-xl border border-[color:var(--line-2)] bg-[color:var(--inset)] px-3 text-base text-[color:var(--fg)]"
+            }
+          )
+        ] }, k)) }),
+        settings.tradeApproval === "auto" && /* @__PURE__ */ jsx("p", { className: "text-xs text-[color:var(--down)]", children: "במצב אוטומטי פקודות יוצאות בלי לשאול. השתמשו בו רק אחרי שמדד האמינות מראה יתרון לאורך זמן, ותמיד עם תקרות." })
+      ] })
+    ] }),
+    /* @__PURE__ */ jsxs("section", { className: card, children: [
+      /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "מעקב אחרי תיקים מפורסמים" }),
+      /* @__PURE__ */ jsxs("ul", { className: "mt-2 flex flex-col gap-2 text-sm", children: [
+        /* @__PURE__ */ jsxs("li", { children: [
+          /* @__PURE__ */ jsx("b", { children: "טראמפ" }),
+          " ",
+          /* @__PURE__ */ jsx("span", { className: "text-[color:var(--fg-3)]", children: "· הדיווחים מגיעים באיחור של 45 עד 110 יום, ורק בטווחי סכומים. אי אפשר להעתיק בזמן." })
+        ] }),
+        /* @__PURE__ */ jsxs("li", { children: [
+          /* @__PURE__ */ jsx("b", { children: "חברי קונגרס (פלוסי וכו׳)" }),
+          " ",
+          /* @__PURE__ */ jsx("span", { className: "text-[color:var(--fg-3)]", children: "· עד 45 יום איחור. התשואות של אפליקציות העתקה הן שיווק, לא מבוקרות." })
+        ] }),
+        /* @__PURE__ */ jsxs("li", { children: [
+          /* @__PURE__ */ jsx("b", { children: "JPMorgan" }),
+          " ",
+          /* @__PURE__ */ jsx("span", { className: "text-[color:var(--fg-3)]", children: "· הכי מהיר: האחזקות של JEPI ו-JEPQ מתפרסמות כל יום. רשימת ההמלצות שלהם רק ללקוחות, ה-13F באיחור של 45 יום." })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsx("p", { className: "mt-2 text-xs text-[color:var(--fg-4)]", children: "אפשר לחבר בהמשך דרך Quiver API (בתשלום) או SEC EDGAR (חינם)." })
+    ] })
+  ] });
+}
 var TABS = [
   { id: "dashboard", label: "לוח בקרה", icon: "dash" },
   { id: "table", label: "טבלת תיק", icon: "table" },
+  { id: "strategies", label: "אסטרטגיות", icon: "target" },
   { id: "settings", label: "הגדרות סוכנים", icon: "sliders" },
   { id: "alerts", label: "התראות", icon: "bell" }
 ];
@@ -5434,7 +5643,7 @@ function SwingPulseApp() {
               digestBusy: digestState.busy,
               hasPortfolio: !!portfolio
             }
-          ) : tab === "alerts" ? /* @__PURE__ */ jsx(AlertsTab, { alerts, clearAlerts: () => {
+          ) : tab === "strategies" ? /* @__PURE__ */ jsx(StrategiesTab, { settings, setSettings, mode: isDemo ? "demo" : "live", canRun: serverOk && !SANDBOX }) : tab === "alerts" ? /* @__PURE__ */ jsx(AlertsTab, { alerts, clearAlerts: () => {
             setAlerts([]);
             if (syncedRef.current) putState({ alerts: [] }).catch(() => {
             });

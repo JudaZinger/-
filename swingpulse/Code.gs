@@ -8,11 +8,11 @@
    Secrets live in Script Properties (only the owner can read them).
    =================================================================================== */
 
-var GAS_VERSION = '6.8.2';
+var GAS_VERSION = '6.9.0';
 var DEFAULT_MODEL = 'gemini-flash-latest';
 var FALLBACK_MODELS = ['gemini-flash-lite-latest', 'gemini-2.5-flash'];
 var CELL_MAX = 45000;                 // a Sheets cell holds 50,000 characters; keep a margin
-var STATE_KEYS = ['portfolio', 'portfolioIL', 'digest', 'settings', 'alerts', 'meta', 'orders', 'updatedAt'];
+var STATE_KEYS = ['portfolio', 'portfolioIL', 'digest', 'settings', 'alerts', 'meta', 'orders', 'track', 'updatedAt'];
 
 /* ---------- web app ---------- */
 
@@ -60,6 +60,8 @@ var RPC = {
   placeOrder: function (order, mode) { return placeOrder_(order, mode); },
   cancelOrder: function (id, mode) { return cancelOrder_(id, mode); },
   fillOrder: function (id, mode, price) { return fillOrder_(id, mode, price); },
+  trackRecord: function () { return trackRecord_(); },
+  backtest: function (mode) { return backtest_(mode); },
   latestAlerts: function () { return (readState_().alerts || []).slice(0, 5).map(function (a) { return { ticker: a.ticker, action: a.action, kind: a.kind || '', text: alertText(a), at: a.at }; }); }
 };
 
@@ -470,18 +472,21 @@ function notify_(list, settings) {
 
 function runDigest_(portfolioIn, gopts, ilIn) {
   var t0 = Date.now();
-  var books = { portfolio: portfolioIn, portfolioIL: ilIn || null }, liveCount = 0, rate = FX_FALLBACK;
+  var books = { portfolio: portfolioIn, portfolioIL: ilIn || null }, liveCount = 0, rate = FX_FALLBACK, bench = null;
   try {
-    var q = quotesWithFx_(allTickers_(books));
+    var q = quotesWithFx_(allTickers_(books).concat([BENCH]));
     rate = q.fx.rate;
+    bench = q.quotes[BENCH] && q.quotes[BENCH].price;
+    if (allTickers_(books).indexOf(BENCH) < 0) delete q.quotes[BENCH];   // the yardstick is not a holding
     liveCount = Object.keys(q.quotes).length;
     if (liveCount) books = Object.assign(books, liveBooks_(books, q));
   } catch (e) { console.warn('digest quotes: ' + e.message); }
   var portfolio = digestInput(books.portfolio, books.portfolioIL, rate);
   var search = secret_('ENABLE_SEARCH') !== 'false';
+  var strategy = (readState_().settings || {}).strategy || 'swing';
   var call = function (withSearch) {
     var req = {
-      contents: [{ role: 'user', parts: [{ text: digestPrompt(portfolio, { search: withSearch }) }] }],
+      contents: [{ role: 'user', parts: [{ text: digestPrompt(portfolio, { search: withSearch, strategy: strategy }) }] }],
       generationConfig: { responseMimeType: 'application/json', responseJsonSchema: DIGEST_SCHEMA }
     };
     if (withSearch) req.tools = [{ google_search: {} }];
@@ -498,8 +503,13 @@ function runDigest_(portfolioIn, gopts, ilIn) {
   var seen = {};
   out.sources = chunks.filter(function (c) { return c.web && c.web.uri && !seen[c.web.uri] && (seen[c.web.uri] = true); })
     .slice(0, 12).map(function (c) { return { title: c.web.title || c.web.uri, url: c.web.uri }; });
-  out.meta = { model: r.model, liveData: usedSearch, livePrices: liveCount, ms: Date.now() - t0, at: new Date().toISOString() };
-  return { digest: out, portfolio: books.portfolio, portfolioIL: books.portfolioIL };
+  out.meta = { model: r.model, strategy: strategy, liveData: usedSearch, livePrices: liveCount, ms: Date.now() - t0, at: new Date().toISOString() };
+  return { digest: out, portfolio: books.portfolio, portfolioIL: books.portfolioIL, bench: bench };
+}
+/** The advice of a fresh digest, logged for the track record against the S&P 500. */
+function trackOf_(cur, res) {
+  try { return recordRecs(cur.track, res.digest, pricesFromBooks(res.portfolio, res.portfolioIL), res.bench, res.digest.meta.at); }
+  catch (e) { console.warn('track: ' + e.message); return cur.track || []; }
 }
 
 /* ---------- functions the page calls (google.script.run) ---------- */
@@ -558,7 +568,7 @@ function apiDigest(portfolioJson, opts) {
     var prev = opts.trigger === 'import' ? null : st.digest;
     var fresh = buildAlerts(prev, out, bothBooks_(st.portfolio || pf, st.portfolioIL || il), st.settings, opts.trigger || 'manual');
     var meta = Object.assign({}, st.meta, { lastDigestAt: out.meta.at });
-    var patch = { digest: out, alerts: fresh.concat(st.alerts || []), meta: meta };
+    var patch = { digest: out, alerts: fresh.concat(st.alerts || []), meta: meta, track: trackOf_(st, res) };
     if (res.portfolio) patch.portfolio = st.portfolio ? applyLiveFrom_(st.portfolio, res.portfolio) : res.portfolio;
     if (res.portfolioIL) patch.portfolioIL = st.portfolioIL ? applyLiveFrom_(st.portfolioIL, res.portfolioIL) : res.portfolioIL;
     setState_(patch);
@@ -645,7 +655,7 @@ function agentTick() {
         fresh = buildAlerts(cur.digest, res.digest, bothBooks_(cur.portfolio, cur.portfolioIL), cur.settings, 'auto');
         var m = Object.assign({}, cur.meta, { lastDigestAt: res.digest.meta.at });
         delete m.lastDigestTryAt; delete m.digestFails; delete m.lastDigestError;
-        return { digest: res.digest, alerts: fresh.concat(cur.alerts || []), meta: m };
+        return { digest: res.digest, alerts: fresh.concat(cur.alerts || []), meta: m, track: trackOf_(cur, res) };
       });
       notify_(fresh, cur2.settings);
     } catch (e) {
@@ -997,10 +1007,62 @@ function analysts_(ticker, mode, refresh) {
 }
 
 
+/* ---------- track record and backtests ---------- */
+
+/** How the app's advice did against the S&P 500. Outcomes that reached the horizon are frozen and saved. */
+function trackRecord_() {
+  var st = readState_();
+  var log = st.track || [];
+  var tickers = log.map(function (e) { return e.t; }).filter(function (t, i, a) { return a.indexOf(t) === i; });
+  if (!tickers.length) return scoreTrack([], {}, 0).summary;
+  var q = getQuotes_(tickers.concat([BENCH])).quotes, px = {};
+  Object.keys(q).forEach(function (k) { px[k] = q[k].price; });
+  var res = scoreTrack(log, px, px[BENCH]);
+  var frozen = res.log.filter(function (e) { return e.o; }).length, before = log.filter(function (e) { return e.o; }).length;
+  if (frozen > before) setState_(function (cur) {
+    var byKey = {}; res.log.forEach(function (e) { if (e.o) byKey[e.at + e.t] = e.o; });
+    return { track: (cur.track || []).map(function (e) { return byKey[e.at + e.t] && !e.o ? Object.assign({}, e, { o: byKey[e.at + e.t] }) : e; }) };
+  });
+  return res.summary;
+}
+
+/** One-year rule backtests on the holdings of a mode, against SPY. Cached 6 hours. */
+function backtest_(mode) {
+  var h = mode === 'demo' ? readDemo_() : readState_();
+  var tickers = usTickers(h.portfolio, h.portfolioIL);
+  if (!tickers.length) throw apiError_('no_positions', 'אין מניות אמריקאיות בתיק');
+  var key = 'bt2:' + tickers.slice().sort().join(',');
+  var cache = null, hit = null;
+  try { cache = CacheService.getScriptCache(); hit = cache.get(key); } catch (e) { /* no cache: compute */ }
+  if (hit) return JSON.parse(hit);
+  var all = tickers.concat([BENCH]);
+  var reqs = all.map(function (t) {
+    return { url: 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(toYahoo(t) || t) + '?range=2y&interval=1d&includePrePost=false',
+      muteHttpExceptions: true, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36' } };
+  });
+  var series = {}, bench = null;
+  UrlFetchApp.fetchAll(reqs).forEach(function (res, i) {
+    if (res.getResponseCode() !== 200) return;
+    try {
+      var c = parseCandles(JSON.parse(res.getContentText())).candles.map(function (x) { return { t: x.t, c: x.c }; });
+      if (all[i] === BENCH) bench = c; else series[all[i]] = c;
+    } catch (e) { /* skipped below */ }
+  });
+  var out = backtest(series, bench);
+  out.at = new Date().toISOString();
+  if (cache) { try { cache.put(key, JSON.stringify(out), 6 * 3600); } catch (e) { /* too big for the cache */ } }
+  return out;
+}
+
+
 /* ---------------- lib/store.js ---------------- */
 var __store = (function () {
 const DEFAULT_SETTINGS = {
   frequency: 'eod',
+  strategy: 'swing',          // advice style (lib/digest.js STRATEGIES)
+  tradeApproval: 'manual',    // broker orders: 'manual' = approve each one, 'auto' = within the limits below
+  maxOrderUsd: 1000,
+  maxDailyUsd: 3000,
   marketHoursOnly: true,
   alertTypes: { sell: true, trim: true, buy: true, change: true, stop: true },
   minAllocationPct: 0,
@@ -1244,7 +1306,16 @@ const DIGEST_SCHEMA = {
   required: ['marketSummary', 'positions', 'portfolioNotes']
 };
 
-function digestPrompt(portfolio, { search }) {
+/** Advice styles the user can pick. The AI (Gemini) follows the style; it is not the named model itself. */
+const STRATEGIES = {
+  swing: { name: 'סווינג מאוזן', style: '' },
+  grok: { name: 'בסגנון Grok: מומנטום אגרסיבי', style: 'STYLE: aggressive momentum, the way Grok 4.20 traded when it won Alpha Arena 1.5. Favor the strongest trends (price above rising 20/50-day averages, near 20-day highs), ADD to leaders on strength, CUT_LOSS quickly on laggards below the 50-day average. Tight trailing stops (about 6-8% below price). Concentration in the strongest themes is acceptable, but never suggest leverage or margin.' },
+  claude: { name: 'בסגנון Claude: תרחישים ויציאה מוגדרת', style: 'STYLE: scenario-based and defensive, the way Claude traded in public AI trading arenas. For each position think of a bull and a bear case and state in bullets the exact exit condition (a price or an event) that would prove the bear case. Prefer TRIM over full exits, keep winners with a clear catalyst, cut positions whose thesis broke. Wider stops (about 10-12%), fewer changes.' },
+  trend: { name: 'כלל מגמה: ממוצע 200 יום', style: 'STYLE: simple trend rule. HOLD or ADD only positions trading above their long-term trend (use sma50 as the proxy when no 200-day average is given); TAKE_PROFIT or CUT_LOSS positions that closed clearly below it. Ignore short-term noise and news. Few changes.' },
+  monthly: { name: 'בדיקה חודשית רגועה', style: 'STYLE: calm monthly review. Change a position only on a big move: CUT_LOSS a position more than 7% below its recent high and below its 50-day average; otherwise HOLD. No TRIM for small moves, no daily trading.' },
+};
+
+function digestPrompt(portfolio, { search, strategy } = {}) {
   const slim = {
     currency: portfolio.currency || 'USD',
     cashBalance: num(portfolio.cashBalance),
@@ -1269,7 +1340,7 @@ ${search
     ? '- Use Google Search for each ticker\'s recent price action, trend vs. 20/50-day moving averages, and any catalyst in the next 2-4 weeks (earnings, guidance). In dataNote say what you found and how recent it is.'
     : '- You have NO live market data. Base everything only on the numbers above, and say so in dataNote. Do not invent prices, moving averages or news.'}
 Also: marketSummary (overall ${portfolio.fxRate ? 'US and Tel Aviv (TA-35 / TA-125)' : 'US'} market stance for swing traders${search ? ', from current data' : ', or say it is unknown without live data'}), and portfolioNotes about concentration (any position over 25% of the portfolio), cash level and total risk to stops.
-Rules: never invent numbers you did not see or look up. This is decision support, not a guarantee — no promises of returns.`;
+${STRATEGIES[strategy] && STRATEGIES[strategy].style ? STRATEGIES[strategy].style + '\n' : ''}Rules: never invent numbers you did not see or look up. This is decision support, not a guarantee — no promises of returns.`;
 }
 
 /** Sanity-check model output against the portfolio; drop impossible levels instead of showing them. */
@@ -1305,10 +1376,11 @@ function validateDigest(d, portfolio) {
   };
 }
 
-return { ACTIONS, DIGEST_SCHEMA, digestPrompt, validateDigest };
+return { ACTIONS, DIGEST_SCHEMA, STRATEGIES, digestPrompt, validateDigest };
 })(num);
 var ACTIONS = __digest.ACTIONS;
 var DIGEST_SCHEMA = __digest.DIGEST_SCHEMA;
+var STRATEGIES = __digest.STRATEGIES;
 var digestPrompt = __digest.digestPrompt;
 var validateDigest = __digest.validateDigest;
 
@@ -2338,4 +2410,178 @@ var emptyBook = __markets.emptyBook;
 var bothBooksForPrompt = __markets.bothBooksForPrompt;
 var digestInput = __markets.digestInput;
 var isTaseOpen = __markets.isTaseOpen;
+
+/* ---------------- lib/track.js ---------------- */
+var __track = (function () {
+// Track record of the app's own advice against the S&P 500, and simple rule backtests. Pure functions — unit-tested.
+
+const BENCH = 'SPY';
+const HORIZON_DAYS = 28;
+const SELLS = ['TRIM', 'TAKE_PROFIT', 'CUT_LOSS'];
+const DAY = 864e5;
+const r2 = x => Math.round(x * 100) / 100;
+const isTA = t => /\.TA$/i.test(String(t));
+
+/**
+ * Add the advice of a fresh digest to the log. One entry per stock per action change, or a week after the last one.
+ * prices: { TICKER: price } at digest time; bench: SPY price at digest time.
+ */
+function recordRecs(log, digest, prices, bench, at = new Date().toISOString()) {
+  const out = Array.isArray(log) ? log.slice() : [];
+  if (!digest || !Array.isArray(digest.positions) || !(bench > 0)) return out;
+  const last = new Map();
+  for (const e of out) last.set(e.t, e);
+  for (const v of digest.positions) {
+    const t = String(v.ticker || '').toUpperCase();
+    const p = Number(prices && prices[t]);
+    if (!t || isTA(t) || !(p > 0)) continue;           // US only for now: SPY is not a fair yardstick for Tel Aviv
+    const prev = last.get(t);
+    if (prev && prev.a === v.action && Date.parse(at) - Date.parse(prev.at) < 7 * DAY) continue;
+    const e = { at, t, a: v.action, p, b: bench, s: (digest.meta && digest.meta.strategy) || 'swing' };
+    out.push(e); last.set(t, e);
+  }
+  return out.slice(-400);
+}
+
+/** Score each piece of advice: did following it beat simply holding the S&P 500? */
+function edgeOf(e, price, bench) {
+  const r = price / e.p - 1, br = bench / e.b - 1;
+  return { r, br, edge: SELLS.includes(e.a) ? br - r : r - br };
+}
+
+/**
+ * Freeze entries that reached the horizon (their outcome no longer moves) and summarize.
+ * quotes: { TICKER: price now }, benchNow: SPY now. Returns { log, summary }.
+ */
+function scoreTrack(log, quotes, benchNow, now = Date.now()) {
+  const out = [], rows = [];
+  for (const e0 of Array.isArray(log) ? log : []) {
+    const e = { ...e0 };
+    const age = (now - Date.parse(e.at)) / DAY;
+    if (!e.o && age >= 1 && quotes[e.t] > 0 && benchNow > 0) {
+      const s = edgeOf(e, quotes[e.t], benchNow);
+      if (age >= HORIZON_DAYS) e.o = { r: +s.r.toFixed(4), br: +s.br.toFixed(4) };
+      rows.push({ ...e, ...s, age, done: age >= HORIZON_DAYS });
+    } else if (e.o) {
+      const edge = SELLS.includes(e.a) ? e.o.br - e.o.r : e.o.r - e.o.br;
+      rows.push({ ...e, r: e.o.r, br: e.o.br, edge, age, done: true });
+    }
+    out.push(e);
+  }
+  return { log: out, summary: summarize(rows, log) };
+}
+
+function summarize(rows, log) {
+  const pack = list => list.length ? {
+    n: list.length, hit: r2(100 * list.filter(x => x.edge > 0).length / list.length),
+    edge: r2(100 * list.reduce((s, x) => s + x.edge, 0) / list.length)
+  } : { n: 0, hit: null, edge: null };
+  const active = rows.filter(x => x.a !== 'HOLD');
+  const byAction = {};
+  for (const a of ['ADD', 'HOLD', 'TRIM', 'TAKE_PROFIT', 'CUT_LOSS']) byAction[a] = pack(rows.filter(x => x.a === a));
+  const all = pack(active), done = pack(active.filter(x => x.done));
+  const since = (Array.isArray(log) && log.length) ? log[0].at : null;
+  let verdict;
+  if (all.n < 10) verdict = 'עדיין מעט מדי נתונים. צריך לפחות 10 המלצות קנייה/מכירה שעברו שבוע.';
+  else if (all.edge > 1 && all.hit >= 55) verdict = `ההמלצות מנצחות את ה-S&P בממוצע של ${all.edge}% להמלצה.`;
+  else if (all.edge < -1) verdict = `ההמלצות מפסידות ל-S&P בממוצע של ${Math.abs(all.edge)}% להמלצה. עדיף מדד.`;
+  else verdict = 'בערך תיקו מול ה-S&P. אין יתרון ברור עדיין.';
+  const recent = rows.filter(x => x.a !== 'HOLD').sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 12)
+    .map(x => ({ at: x.at, t: x.t, a: x.a, r: r2(100 * x.r), br: r2(100 * x.br), edge: r2(100 * x.edge), done: x.done }));
+  const byStrategy = {};
+  for (const x of active) (byStrategy[x.s || 'swing'] = byStrategy[x.s || 'swing'] || []).push(x);
+  for (const k in byStrategy) byStrategy[k] = pack(byStrategy[k]);
+  return { since, all, done, byAction, byStrategy, verdict, recent, horizon: HORIZON_DAYS, bench: BENCH };
+}
+
+/* ---------- simple rule backtests on daily closes ---------- */
+
+/** closes: [{t, c}] ascending; the test runs from index `start` (earlier closes only feed the averages). */
+function runRule(closes, rule, start) {
+  const eq = [], c0 = closes[start].c;
+  let inPos = true, cash = 1, sh = 1 / c0, ref = c0, peak = c0, trades = 0, exitPx = null;
+  const ma = (i, n) => { let s = 0; for (let k = i - n; k < i; k++) s += closes[k].c; return s / n; };
+  for (let i = start; i < closes.length; i++) {
+    const c = closes[i].c, d = i - start;
+    if (!inPos && exitPx != null) exitPx = Math.min(exitPx, c);   // the low since leaving
+    if (rule === 'monthly' && d > 0 && d % 21 === 0) {           // look once a month: out below -7% from the high since entry, back in at +10% from the low
+      if (inPos && c < ref * 0.93) { cash = sh * c; sh = 0; inPos = false; exitPx = c; trades++; }
+      else if (!inPos && c > exitPx * 1.10) { sh = cash / c; cash = 0; inPos = true; ref = c; trades++; }
+      else if (inPos) ref = Math.max(ref, c);
+    }
+    if (rule === 'trend' && d % 5 === 0 && i >= 200) {          // weekly: hold only above the 200-day average
+      const m = ma(i, 200);
+      if (inPos && c < m) { cash = sh * c; sh = 0; inPos = false; trades++; }
+      else if (!inPos && c > m) { sh = cash / c; cash = 0; inPos = true; trades++; }
+    }
+    if (rule === 'trail') {                                      // 10% trailing stop, back in at a new 20-day high
+      if (inPos) { peak = Math.max(peak, c); if (c < peak * 0.9) { cash = sh * c; sh = 0; inPos = false; trades++; } }
+      else if (i >= 20 && c >= Math.max(...closes.slice(i - 20, i).map(x => x.c))) { sh = cash / c; cash = 0; inPos = true; peak = c; trades++; }
+    }
+    eq.push(inPos ? sh * c : cash);
+  }
+  return { eq, trades };
+}
+
+function stats(eq) {
+  let peak = eq[0], dd = 0;
+  for (const v of eq) { peak = Math.max(peak, v); dd = Math.min(dd, v / peak - 1); }
+  return { ret: r2(100 * (eq[eq.length - 1] / eq[0] - 1)), maxDD: r2(100 * dd) };
+}
+
+const RULES = {
+  hold: 'קנה והחזק',
+  monthly: 'בדיקה חודשית: יציאה ב-7%-, חזרה ב-10%+ מהשפל',
+  trend: 'מגמה: מחזיקים רק מעל ממוצע 200 יום',
+  trail: 'סטופ נגרר 10%, חזרה בשיא 20 יום',
+};
+const BT_DAYS = 252;
+
+/**
+ * Equal-weight backtest of the current holdings over the last year, against SPY. series: { TICKER: [{t, c}] } daily,
+ * ideally two years so the 200-day average is ready from day one. Stocks with less than a year are skipped (and listed).
+ */
+function backtest(series, bench, days = BT_DAYS) {
+  const tickers = Object.keys(series || {}).filter(t => (series[t] || []).length >= days);
+  const skipped = Object.keys(series || {}).filter(t => !tickers.includes(t));
+  if (!tickers.length || !bench || bench.length < days) return { error: 'אין מספיק נתוני מחירים לבדיקה.', skipped };
+  const rules = {};
+  for (const rule of Object.keys(RULES)) {
+    let trades = 0;
+    const curves = tickers.map(t => { const r = runRule(series[t], rule, series[t].length - days); trades += r.trades; return r.eq; });
+    const eq = Array.from({ length: days }, (_, i) => curves.reduce((s, c) => s + c[i], 0) / curves.length);
+    rules[rule] = { name: RULES[rule], ...stats(eq), trades };
+  }
+  const bw = bench.slice(bench.length - days);
+  const spy = {};
+  for (const rule of ['hold', 'trend']) { const r = runRule(bench, rule, bench.length - days); spy[rule] = { ...stats(r.eq), trades: r.trades }; }
+  return { from: new Date(bw[0].t * 1000).toISOString().slice(0, 10), days, stocks: tickers.length, skipped, rules,
+    bench: { name: 'S&P 500 (SPY)', ...spy.hold, trades: 0 }, benchTrend: { name: 'SPY עם ממוצע 200 יום', ...spy.trend } };
+}
+
+/** { TICKER: currentPrice } from portfolio books. */
+function pricesFromBooks(...books) {
+  const out = {};
+  for (const b of books) for (const p of (b && b.positions) || []) if (p.currentPrice > 0) out[String(p.ticker).toUpperCase()] = p.currentPrice;
+  return out;
+}
+/** US tickers of the books (the backtest uses SPY as the yardstick). */
+function usTickers(...books) {
+  const s = new Set();
+  for (const b of books) for (const p of (b && b.positions) || []) { const t = String(p.ticker).toUpperCase(); if (!/\.TA$|\.CVR$|^\d+$/.test(t)) s.add(t); }
+  return [...s].slice(0, 30);
+}
+
+return { BENCH, HORIZON_DAYS, recordRecs, edgeOf, scoreTrack, RULES, BT_DAYS, backtest, pricesFromBooks, usTickers };
+})();
+var BENCH = __track.BENCH;
+var HORIZON_DAYS = __track.HORIZON_DAYS;
+var recordRecs = __track.recordRecs;
+var edgeOf = __track.edgeOf;
+var scoreTrack = __track.scoreTrack;
+var RULES = __track.RULES;
+var BT_DAYS = __track.BT_DAYS;
+var backtest = __track.backtest;
+var pricesFromBooks = __track.pricesFromBooks;
+var usTickers = __track.usTickers;
 
