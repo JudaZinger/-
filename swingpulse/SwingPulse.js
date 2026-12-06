@@ -171,18 +171,18 @@ var TASE_SYMBOLS = {
   "כלל עסקי ביטוח": "CLIS.TA",
   "אל על": "ELAL.TA",
   "פז": "PZOL.TA",
-  "פז נפט": "PZOL.TA",
-  'ת"א 35': "TA35.TA",
-  'ת"א-35': "TA35.TA",
-  "תא 35": "TA35.TA",
-  'ת"א 125': "TA125.TA",
-  'ת"א-125': "TA125.TA"
+  "פז נפט": "PZOL.TA"
 };
+var FUND_RE = /מחקה|תכלית|קסם|MTF|ETF|קרן|(?:^|\s)סל(?:\s|$)|\bסל\b/i;
+var INDEX_RE = /^TA-?\d+(\.TA)?$/;
 function taseSymbol({ ticker, companyName, securityNumber } = {}) {
-  const t = String(ticker || "").trim().toUpperCase().replace(/^TASE:/, "");
+  let t = String(ticker || "").trim().toUpperCase().replace(/^TASE:/, "");
+  if (INDEX_RE.test(t)) t = "";
   if (/^[A-Z][A-Z0-9]{0,9}\.TA$/.test(t)) return t;
   if (/^[A-Z][A-Z0-9]{0,9}$/.test(t) && t.length >= 2) return `${t}.TA`;
   const name = String(companyName || "").replace(/\s+/g, " ").trim();
+  const secNo = String(securityNumber || ticker || "").replace(/\D/g, "");
+  if (FUND_RE.test(name) && secNo.length >= 5) return secNo;
   if (TASE_SYMBOLS[name]) return TASE_SYMBOLS[name];
   const hit = Object.keys(TASE_SYMBOLS).filter((k) => k.length >= 3 && name.includes(k)).sort((a, b) => b.length - a.length)[0];
   if (hit) return TASE_SYMBOLS[hit];
@@ -276,11 +276,17 @@ function combineBooks(us, il, rate, display = "ILS") {
     liveCount: books.reduce((a, [b]) => a + (b.liveCount || 0), 0)
   };
 }
+function quoteFits(oldPrice, livePrice) {
+  const a = Number(oldPrice), b = Number(livePrice);
+  if (!(a > 0) || !(b > 0)) return true;
+  const r = b / a;
+  return r < 4 && r > 0.25;
+}
 
 // SwingPulse.jsx
 import { Component, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-var APP_VERSION = "6.9.0";
+var APP_VERSION = "6.10.0";
 var APP_ENGINE = "Gemini Core";
 function resolveApiBase() {
   if (typeof window === "undefined" || !window.location) return "http://localhost:5001";
@@ -947,6 +953,7 @@ function applyLiveQuotes(portfolio, quotes, at) {
     const q = quotes[String(p.ticker).toUpperCase()];
     const cur = p.currency || portfolio.currency;
     if (!q || !(q.price > 0) || cur && q.currency && String(cur).toUpperCase() !== String(q.currency).toUpperCase()) return p;
+    if (!quoteFits(p.currentPrice, q.price)) return p;
     hits++;
     const shares = Number(p.shares) || 0, avg = Number(p.avgPrice) || 0;
     return {
@@ -4618,6 +4625,242 @@ var ACTION_HE = { ADD: "לחזק", HOLD: "להחזיק", TRIM: "להקטין", T
 var pctCls = (v) => v == null ? "" : v > 0 ? "text-[color:var(--up)]" : v < 0 ? "text-[color:var(--down)]" : "";
 var shortDate = (d) => validDate(d) ? new Intl.DateTimeFormat("he-IL", { timeZone: TZ, day: "numeric", month: "numeric" }).format(new Date(d)) : "—";
 var pctTxt = (v) => v == null ? "—" : `${v > 0 ? "+" : ""}${v}%`;
+var SIDE_HE = { BUY: "קנייה", SELL: "מכירה" };
+function PlanSection({ canRun }) {
+  const [st, setSt] = useState({ busy: false, data: null, error: "" });
+  const [capital, setCapital] = useState("");
+  const [pcts, setPcts] = useState({ core: 50, trend: 20, rotation: 15, ai: 15 });
+  const [picked, setPicked] = useState({});
+  const run = useCallback((fn, ...args) => {
+    setSt((s) => ({ ...s, busy: true, error: "" }));
+    return rpc(fn, ...args).then(
+      (d2) => {
+        setSt({ busy: false, data: d2, error: "" });
+        setPicked({});
+        if (!capital && d2.suggestCapital) setCapital(String(d2.suggestCapital));
+        return d2;
+      },
+      (e) => setSt((s) => ({ ...s, busy: false, error: e.message }))
+    );
+  }, [capital]);
+  useEffect(() => {
+    if (canRun) run("planGet");
+  }, [canRun]);
+  const d = st.data, plan = d?.plan;
+  const sum = Object.values(pcts).reduce((a, b) => a + (Number(b) || 0), 0);
+  const card = "rounded-3xl border border-[color:var(--line)] bg-[color:var(--card)] p-5";
+  const key = (o) => `${o.sleeve}|${o.ticker}|${o.side}`;
+  const chosen = (d?.proposals || []).filter((o) => picked[key(o)] !== false);
+  const sleeveName = (id) => d?.sleeves?.find((x) => x.id === id)?.name || id;
+  return /* @__PURE__ */ jsxs("section", { className: card, children: [
+    /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2", children: [
+      /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "התוכנית: 4 חלקים" }),
+      /* @__PURE__ */ jsx("button", { type: "button", onClick: () => run("planGet"), disabled: st.busy || !canRun, "aria-label": "רענון", className: "ms-auto grid h-9 w-9 place-items-center rounded-xl border border-[color:var(--line-2)] disabled:opacity-40", children: /* @__PURE__ */ jsx(Icon, { name: "refresh", spin: st.busy }) })
+    ] }),
+    /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: "התיק מתחלק לארבע אסטרטגיות, וכל אחת נמדדת בנפרד מול S&P 500. עד שאינטראקטיב מחובר, הכל נעשה על הנייר: אפשר לראות מה כל חלק היה קונה, בלי כסף אמיתי." }),
+    !canRun && /* @__PURE__ */ jsx("p", { className: "mt-3 text-sm text-[color:var(--fg-3)]", children: "זמין עם חשבון מחובר." }),
+    st.error && /* @__PURE__ */ jsx("p", { className: "mt-3 text-sm text-[color:var(--down)]", children: st.error }),
+    d && !plan && /* @__PURE__ */ jsxs("div", { className: "mt-4 flex flex-col gap-3", children: [
+      d.sleeves.map((x) => /* @__PURE__ */ jsxs("label", { className: "flex items-center gap-3 rounded-2xl bg-[color:var(--inset)] p-3", children: [
+        /* @__PURE__ */ jsxs("div", { className: "min-w-0 flex-1", children: [
+          /* @__PURE__ */ jsx("b", { className: "text-sm", children: x.name }),
+          /* @__PURE__ */ jsx("p", { className: "text-xs text-[color:var(--fg-3)]", children: x.how })
+        ] }),
+        /* @__PURE__ */ jsx(
+          "input",
+          {
+            type: "number",
+            inputMode: "numeric",
+            min: "0",
+            max: "100",
+            value: pcts[x.id],
+            dir: "ltr",
+            "aria-label": `אחוז ל${x.name}`,
+            onChange: (e) => setPcts((p) => ({ ...p, [x.id]: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })),
+            className: "h-11 w-16 flex-none rounded-xl border border-[color:var(--line-2)] bg-[color:var(--card)] text-center text-base"
+          }
+        ),
+        /* @__PURE__ */ jsx("span", { className: "text-sm", children: "%" })
+      ] }, x.id)),
+      /* @__PURE__ */ jsxs("label", { className: "flex flex-col gap-1 text-xs text-[color:var(--fg-3)]", children: [
+        "סכום למעקב ($). ברירת מחדל: שווי התיק האמריקאי",
+        /* @__PURE__ */ jsx(
+          "input",
+          {
+            type: "number",
+            inputMode: "numeric",
+            min: "100",
+            step: "100",
+            value: capital,
+            dir: "ltr",
+            onChange: (e) => setCapital(e.target.value),
+            className: "min-h-11 rounded-xl border border-[color:var(--line-2)] bg-[color:var(--inset)] px-3 text-base text-[color:var(--fg)]"
+          }
+        )
+      ] }),
+      sum !== 100 && /* @__PURE__ */ jsxs("p", { className: "text-xs text-[color:var(--down)]", children: [
+        "האחוזים מסתכמים ל-",
+        sum,
+        ", צריך 100."
+      ] }),
+      /* @__PURE__ */ jsx(
+        "button",
+        {
+          type: "button",
+          disabled: st.busy || sum !== 100 || !(Number(capital) > 0),
+          onClick: () => run("planStart", Number(capital), pcts),
+          className: "min-h-11 rounded-xl bg-[color:var(--inverse)] px-4 font-semibold text-[color:var(--inverse-fg)] disabled:opacity-40",
+          children: "להתחיל מעקב על הנייר"
+        }
+      )
+    ] }),
+    plan && /* @__PURE__ */ jsxs(Fragment, { children: [
+      /* @__PURE__ */ jsxs("div", { className: "mt-4 grid grid-cols-3 gap-2 text-center", children: [
+        /* @__PURE__ */ jsxs("div", { className: "rounded-2xl bg-[color:var(--inset)] p-3", children: [
+          /* @__PURE__ */ jsx("div", { className: "text-xs text-[color:var(--fg-3)]", children: "שווי" }),
+          /* @__PURE__ */ jsx("b", { className: "tabular-nums", dir: "ltr", children: money(plan.value, "USD") })
+        ] }),
+        /* @__PURE__ */ jsxs("div", { className: "rounded-2xl bg-[color:var(--inset)] p-3", children: [
+          /* @__PURE__ */ jsx("div", { className: "text-xs text-[color:var(--fg-3)]", children: "התוכנית" }),
+          /* @__PURE__ */ jsx("b", { className: `tabular-nums ${pctCls(plan.ret)}`, dir: "ltr", children: pctTxt(plan.ret) })
+        ] }),
+        /* @__PURE__ */ jsxs("div", { className: "rounded-2xl bg-[color:var(--inset)] p-3", children: [
+          /* @__PURE__ */ jsx("div", { className: "text-xs text-[color:var(--fg-3)]", children: "S&P 500" }),
+          /* @__PURE__ */ jsx("b", { className: `tabular-nums ${pctCls(plan.spyRet)}`, dir: "ltr", children: pctTxt(plan.spyRet) })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsx("ul", { className: "mt-3 text-sm", children: plan.sleeves.map((x) => /* @__PURE__ */ jsxs("li", { className: "border-b border-[color:var(--line-soft)] py-2 last:border-0", children: [
+        /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx("b", { children: x.name }),
+          /* @__PURE__ */ jsxs("span", { className: "text-xs text-[color:var(--fg-3)]", children: [
+            x.pct,
+            "%"
+          ] }),
+          /* @__PURE__ */ jsx("span", { className: "ms-auto tabular-nums", dir: "ltr", children: money(x.value, "USD") }),
+          /* @__PURE__ */ jsx("b", { className: `w-16 text-left tabular-nums ${pctCls(x.ret)}`, dir: "ltr", children: pctTxt(x.ret) })
+        ] }),
+        /* @__PURE__ */ jsxs("p", { className: "text-xs text-[color:var(--fg-3)]", dir: "ltr", children: [
+          Object.entries(x.holdings).map(([t, sh]) => `${t} ${sh}`).join(" · ") || "מזומן",
+          x.cash >= 1 && Object.keys(x.holdings).length ? ` · cash ${money(x.cash, "USD")}` : ""
+        ] })
+      ] }, x.id)) }),
+      /* @__PURE__ */ jsxs("p", { className: "mt-1 text-xs text-[color:var(--fg-4)]", children: [
+        "מעקב מ-",
+        shortDate(plan.startAt),
+        ", על ",
+        money(plan.capital, "USD"),
+        "."
+      ] }),
+      /* @__PURE__ */ jsx("h3", { className: "mt-4 font-semibold", children: "פעולות מוצעות עכשיו" }),
+      d.proposals.length === 0 ? /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: "הכל מאוזן. אין מה לעשות." }) : /* @__PURE__ */ jsxs(Fragment, { children: [
+        /* @__PURE__ */ jsx("ul", { className: "mt-2 flex flex-col gap-1.5", children: d.proposals.map((o) => /* @__PURE__ */ jsx("li", { children: /* @__PURE__ */ jsxs("label", { className: "flex items-center gap-2 rounded-xl bg-[color:var(--inset)] px-3 py-2 text-sm", children: [
+          /* @__PURE__ */ jsx("input", { type: "checkbox", checked: picked[key(o)] !== false, onChange: (e) => setPicked((p) => ({ ...p, [key(o)]: e.target.checked })), className: "h-4 w-4" }),
+          /* @__PURE__ */ jsx("b", { className: o.side === "BUY" ? "text-[color:var(--up)]" : "text-[color:var(--down)]", children: SIDE_HE[o.side] }),
+          /* @__PURE__ */ jsx("b", { dir: "ltr", children: o.ticker }),
+          /* @__PURE__ */ jsx("span", { className: "text-xs text-[color:var(--fg-3)]", children: sleeveName(o.sleeve) }),
+          /* @__PURE__ */ jsxs("span", { className: "ms-auto tabular-nums", dir: "ltr", children: [
+            o.shares,
+            " × ",
+            money(o.price, "USD", 2),
+            " = ",
+            money(o.amount, "USD")
+          ] })
+        ] }) }, key(o))) }),
+        /* @__PURE__ */ jsxs(
+          "button",
+          {
+            type: "button",
+            disabled: st.busy || !chosen.length,
+            onClick: () => run("planApply", chosen.map((o) => ({ sleeve: o.sleeve, ticker: o.ticker, side: o.side }))),
+            className: "mt-3 min-h-11 w-full rounded-xl bg-[color:var(--inverse)] px-4 font-semibold text-[color:var(--inverse-fg)] disabled:opacity-40",
+            children: [
+              "לבצע ",
+              chosen.length,
+              " פעולות על הנייר"
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsx("p", { className: "mt-1 text-xs text-[color:var(--fg-4)]", children: "רק במעקב. כשאינטראקטיב יחובר, אותו כפתור ישלח פקודות אמיתיות, אחרי אישור שלך." })
+      ] })
+    ] }),
+    d?.transition && (d.transition.sell.length > 0 || d.transition.buy.length > 0) && /* @__PURE__ */ jsxs("details", { className: "mt-4 rounded-2xl bg-[color:var(--inset)] p-3 text-sm", children: [
+      /* @__PURE__ */ jsx("summary", { className: "cursor-pointer font-semibold", children: "מעבר מהתיק הנוכחי (ארה״ב) לתוכנית" }),
+      /* @__PURE__ */ jsx("p", { className: "mt-1 text-xs text-[color:var(--fg-3)]", children: "מה למכור ומה לקנות כדי שהתיק האמיתי ייראה כמו התוכנית. התיק בתל אביב לא נכלל. לפני מכירה כדאי לבדוק מס רווחי הון (25%)." }),
+      /* @__PURE__ */ jsxs("div", { className: "mt-2 grid gap-3 sm:grid-cols-2", children: [
+        /* @__PURE__ */ jsxs("div", { children: [
+          /* @__PURE__ */ jsx("b", { className: "text-[color:var(--down)]", children: "למכור" }),
+          /* @__PURE__ */ jsx("ul", { className: "mt-1", children: d.transition.sell.map((x) => /* @__PURE__ */ jsxs("li", { className: "flex justify-between", children: [
+            /* @__PURE__ */ jsxs("span", { dir: "ltr", children: [
+              x.ticker,
+              x.all ? " (הכל)" : ""
+            ] }),
+            /* @__PURE__ */ jsx("span", { className: "tabular-nums", dir: "ltr", children: money(x.amount, "USD") })
+          ] }, x.ticker)) })
+        ] }),
+        /* @__PURE__ */ jsxs("div", { children: [
+          /* @__PURE__ */ jsx("b", { className: "text-[color:var(--up)]", children: "לקנות" }),
+          /* @__PURE__ */ jsx("ul", { className: "mt-1", children: d.transition.buy.map((x) => /* @__PURE__ */ jsxs("li", { className: "flex justify-between", children: [
+            /* @__PURE__ */ jsx("span", { dir: "ltr", children: x.ticker }),
+            /* @__PURE__ */ jsx("span", { className: "tabular-nums", dir: "ltr", children: money(x.amount, "USD") })
+          ] }, x.ticker)) })
+        ] })
+      ] })
+    ] }),
+    plan && /* @__PURE__ */ jsx("button", { type: "button", disabled: st.busy, onClick: () => run("planReset"), className: "mt-4 text-xs text-[color:var(--fg-3)] underline", children: "להתחיל את התוכנית מחדש" })
+  ] });
+}
+function FlexCard() {
+  const [tok, setTok] = useState(""), [qid, setQid] = useState("");
+  const [st, setSt] = useState({ busy: false, msg: "", error: "", preview: null });
+  const save = async () => {
+    setSt({ busy: true, msg: "", error: "", preview: null });
+    try {
+      await saveSecrets({ IBKR_FLEX_TOKEN: tok.trim(), IBKR_FLEX_QUERY: qid.trim() });
+      setTok("");
+      setQid("");
+      setSt({ busy: false, msg: "נשמר. עכשיו: בדיקת חיבור.", error: "", preview: null });
+    } catch (e) {
+      setSt({ busy: false, msg: "", error: e.message, preview: null });
+    }
+  };
+  const sync = async (savePf) => {
+    setSt((s) => ({ ...s, busy: true, msg: savePf ? "מייבא…" : "מושך דוח מאינטראקטיב (עד חצי דקה)…", error: "" }));
+    try {
+      const r = await rpc("flexSync", !!savePf);
+      setSt({ busy: false, msg: savePf ? "התיק עודכן מאינטראקטיב." : "", error: "", preview: r });
+    } catch (e) {
+      setSt((s) => ({ ...s, busy: false, msg: "", error: e.message }));
+    }
+  };
+  const p = st.preview;
+  return /* @__PURE__ */ jsxs("div", { className: "mt-4 flex flex-col gap-2 rounded-2xl bg-[color:var(--inset)] p-3", children: [
+    /* @__PURE__ */ jsx("b", { className: "text-sm", children: "קריאת התיק (Flex, קריאה בלבד)" }),
+    /* @__PURE__ */ jsx("p", { className: "text-xs text-[color:var(--fg-3)]", children: "ב-Client Portal: Performance & Reports ← Flex Queries. יוצרים Activity Flex Query עם Open Positions ו-Cash Report (פורמט XML), ומפעילים Flex Web Service לקבלת טוקן. מדביקים כאן את הטוקן ואת מספר השאילתה. הטוקן נשמר רק בשרת שלך." }),
+    /* @__PURE__ */ jsx("input", { type: "password", autoComplete: "off", placeholder: "Flex token", value: tok, onChange: (e) => setTok(e.target.value), dir: "ltr", className: "min-h-11 rounded-xl border border-[color:var(--line-2)] bg-[color:var(--card)] px-3 text-base" }),
+    /* @__PURE__ */ jsx("input", { inputMode: "numeric", placeholder: "Query ID", value: qid, onChange: (e) => setQid(e.target.value), dir: "ltr", className: "min-h-11 rounded-xl border border-[color:var(--line-2)] bg-[color:var(--card)] px-3 text-base" }),
+    /* @__PURE__ */ jsxs("div", { className: "flex flex-wrap gap-2", children: [
+      /* @__PURE__ */ jsx("button", { type: "button", onClick: save, disabled: st.busy || !tok.trim() || !qid.trim(), className: "min-h-10 rounded-xl border border-[color:var(--line-2)] px-3 text-sm disabled:opacity-40", children: "שמירה" }),
+      /* @__PURE__ */ jsx("button", { type: "button", onClick: () => sync(false), disabled: st.busy, className: "min-h-10 rounded-xl border border-[color:var(--line-2)] px-3 text-sm disabled:opacity-40", children: "בדיקת חיבור" })
+    ] }),
+    st.msg && /* @__PURE__ */ jsx("p", { className: "text-xs text-[color:var(--fg-3)]", children: st.msg }),
+    st.error && /* @__PURE__ */ jsx("p", { className: "text-xs text-[color:var(--down)]", children: st.error }),
+    p && !p.saved && /* @__PURE__ */ jsxs("div", { className: "text-sm", children: [
+      /* @__PURE__ */ jsxs("p", { children: [
+        "חשבון ",
+        p.accountId || "—",
+        ": ",
+        p.us.n,
+        " ניירות בארה״ב, מזומן ",
+        money(p.us.cash, "USD"),
+        ", שווי ",
+        money(p.us.total, "USD"),
+        p.il ? `, ועוד ${p.il.n} בתל אביב` : "",
+        "."
+      ] }),
+      /* @__PURE__ */ jsx("button", { type: "button", onClick: () => sync(true), disabled: st.busy, className: "mt-2 min-h-10 rounded-xl bg-[color:var(--inverse)] px-3 text-sm font-semibold text-[color:var(--inverse-fg)]", children: "להחליף את התיק בתיק מאינטראקטיב" })
+    ] })
+  ] });
+}
 function StrategiesTab({ settings, setSettings, mode, canRun }) {
   const [track, setTrack] = useState({ busy: false, data: null, error: "" });
   const [bt, setBt] = useState({ busy: false, data: null, error: "" });
@@ -4638,6 +4881,7 @@ function StrategiesTab({ settings, setSettings, mode, canRun }) {
   const t = track.data;
   const best = bt.data?.rules ? Object.entries(bt.data.rules).sort((a, b) => b[1].ret - a[1].ret)[0]?.[0] : null;
   return /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-5", children: [
+    /* @__PURE__ */ jsx(PlanSection, { canRun }),
     /* @__PURE__ */ jsxs("section", { className: card, children: [
       /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2", children: [
         /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "מדד אמינות: האפליקציה מול S&P 500" }),
@@ -4751,7 +4995,8 @@ function StrategiesTab({ settings, setSettings, mode, canRun }) {
     ] }),
     /* @__PURE__ */ jsxs("section", { className: card, children: [
       /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "Interactive Brokers" }),
-      /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: "עוד לא מחובר. קריאת התיק תהיה דרך Flex (בלי שרת נוסף). ביצוע פקודות דורש שער קטן שרץ כל הזמן (שרת זול או Raspberry Pi) ואישור 2FA בטלפון פעם ביום. מתחילים בחשבון Paper." }),
+      /* @__PURE__ */ jsx("p", { className: "mt-1 text-sm text-[color:var(--fg-3)]", children: "קריאת התיק: דרך Flex, עובד עכשיו. ביצוע פקודות: דורש שער קטן שרץ כל הזמן (שרת זול או Raspberry Pi) ואישור 2FA בטלפון פעם ביום. מתחילים בחשבון Paper." }),
+      canRun && /* @__PURE__ */ jsx(FlexCard, {}),
       /* @__PURE__ */ jsxs("div", { className: "mt-3 flex flex-col gap-2", children: [
         /* @__PURE__ */ jsx("span", { className: "text-sm font-semibold", children: "אישור פקודות" }),
         /* @__PURE__ */ jsx("div", { className: "grid grid-cols-2 gap-2", children: [["manual", "אישור על כל פקודה", "התראה לטלפון, ואתה מאשר או דוחה"], ["auto", "אישור אוטומטי", "רק בתוך התקרות שלמטה"]].map(([id, name, sub]) => /* @__PURE__ */ jsxs(

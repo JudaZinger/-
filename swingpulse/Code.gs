@@ -8,11 +8,11 @@
    Secrets live in Script Properties (only the owner can read them).
    =================================================================================== */
 
-var GAS_VERSION = '6.9.0';
+var GAS_VERSION = '6.10.0';
 var DEFAULT_MODEL = 'gemini-flash-latest';
 var FALLBACK_MODELS = ['gemini-flash-lite-latest', 'gemini-2.5-flash'];
 var CELL_MAX = 45000;                 // a Sheets cell holds 50,000 characters; keep a margin
-var STATE_KEYS = ['portfolio', 'portfolioIL', 'digest', 'settings', 'alerts', 'meta', 'orders', 'track', 'updatedAt'];
+var STATE_KEYS = ['portfolio', 'portfolioIL', 'digest', 'settings', 'alerts', 'meta', 'orders', 'track', 'plan', 'updatedAt'];
 
 /* ---------- web app ---------- */
 
@@ -61,6 +61,11 @@ var RPC = {
   cancelOrder: function (id, mode) { return cancelOrder_(id, mode); },
   fillOrder: function (id, mode, price) { return fillOrder_(id, mode, price); },
   trackRecord: function () { return trackRecord_(); },
+  planGet: function () { return planGet_(); },
+  planStart: function (capital, pcts) { return planStart_(capital, pcts); },
+  planApply: function (orders) { return planApply_(orders); },
+  planReset: function () { setState_({ plan: null }); return planGet_(); },
+  flexSync: function (save) { return flexSync_(save); },
   backtest: function (mode) { return backtest_(mode); },
   latestAlerts: function () { return (readState_().alerts || []).slice(0, 5).map(function (a) { return { ticker: a.ticker, action: a.action, kind: a.kind || '', text: alertText(a), at: a.at }; }); }
 };
@@ -425,6 +430,7 @@ function applyLive_(portfolio, quotes, at) {
   var positions = portfolio.positions.map(function (p) {
     var q = quotes[String(p.ticker).toUpperCase()];
     if (!q || !(q.price > 0) || !currencyFits(p.currency || portfolio.currency, q.currency)) return p;
+    if (!quoteFits(p.currentPrice, q.price)) { console.warn('quote mismatch ' + p.ticker + ': ' + p.currentPrice + ' vs ' + q.price); return p; }
     hits++;
     var shares = Number(p.shares) || 0, avg = Number(p.avgPrice) || 0;
     return Object.assign({}, p, {
@@ -517,7 +523,7 @@ function trackOf_(cur, res) {
 function apiHealth() {
   return { ok: true, service: 'swingpulse-apps-script', version: GAS_VERSION, model: secret_('GEMINI_MODEL') || DEFAULT_MODEL,
     fallbacks: FALLBACK_MODELS, chunkSize: 6, maxFiles: 100, search: secret_('ENABLE_SEARCH') !== 'false',
-    auth: true, authed: true, agent: agentInstalled_(), telegram: telegramEnabled_(), storage: true, keySet: !!secret_('GEMINI_API_KEY'), platform: 'gas', account: account_(), sheet: sheetInfo_(),
+    auth: true, authed: true, agent: agentInstalled_(), telegram: telegramEnabled_(), storage: true, keySet: !!secret_('GEMINI_API_KEY'), ibkr: !!(secret_('IBKR_FLEX_TOKEN') && secret_('IBKR_FLEX_QUERY')), platform: 'gas', account: account_(), sheet: sheetInfo_(),
     vapidPublicKey: vapidKeys_().publicKey, pushSubs: pushSubs_().length };
 }
 function apiGetState() { return JSON.stringify(readState_()); }
@@ -527,10 +533,11 @@ function apiQuotes(tickers) { return JSON.stringify(getQuotes_(tickers)); }
 /** Secrets typed in the app's settings. Empty values are ignored (existing ones are kept). */
 function apiSaveSecrets(s) {
   var p = props_();
-  ['GEMINI_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'].forEach(function (k) {
+  ['GEMINI_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'IBKR_FLEX_TOKEN', 'IBKR_FLEX_QUERY'].forEach(function (k) {
     if (s && typeof s[k] === 'string' && s[k].trim()) p.setProperty(k, s[k].trim());
   });
   if (s && s.clearTelegram) { p.deleteProperty('TELEGRAM_BOT_TOKEN'); p.deleteProperty('TELEGRAM_CHAT_ID'); }
+  if (s && s.clearIbkr) { p.deleteProperty('IBKR_FLEX_TOKEN'); p.deleteProperty('IBKR_FLEX_QUERY'); }
   ensureAgent_();
   return apiHealth();
 }
@@ -1052,6 +1059,96 @@ function backtest_(mode) {
   out.at = new Date().toISOString();
   if (cache) { try { cache.put(key, JSON.stringify(out), 6 * 3600); } catch (e) { /* too big for the cache */ } }
   return out;
+}
+
+
+/* ---------- the four-part plan (paper until a broker is connected) ---------- */
+
+var YAHOO_UA_ = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36';
+/** ETF trend / momentum signals, cached an hour. */
+function planSignals_() {
+  var cache = null, hit = null;
+  try { cache = CacheService.getScriptCache(); hit = cache.get('plansig1'); } catch (e) { /* no cache */ }
+  if (hit) return JSON.parse(hit);
+  var out = {};
+  UrlFetchApp.fetchAll(PLAN_ETFS.map(function (t) {
+    return { url: 'https://query1.finance.yahoo.com/v8/finance/chart/' + t + '?range=1y&interval=1d&includePrePost=false', muteHttpExceptions: true, headers: { 'User-Agent': YAHOO_UA_ } };
+  })).forEach(function (res, i) {
+    if (res.getResponseCode() !== 200) return;
+    try { out[PLAN_ETFS[i]] = signalOf(parseCandles(JSON.parse(res.getContentText())).candles); } catch (e) { /* skipped */ }
+  });
+  if (cache) { try { cache.put('plansig1', JSON.stringify(out), 3600); } catch (e) { /* fine */ } }
+  return out;
+}
+function planCompute_(st) {
+  var signals = planSignals_();
+  var targets = targetsOf(signals, st.digest, st.portfolio);
+  var tickers = {};
+  PLAN_ETFS.forEach(function (t) { tickers[t] = 1; });
+  Object.keys(targets).forEach(function (k) { Object.keys(targets[k]).forEach(function (t) { if (t !== 'CASH') tickers[t] = 1; }); });
+  ((st.plan && st.plan.sleeves) || []).forEach(function (sl) { Object.keys(sl.holdings || {}).forEach(function (t) { tickers[t] = 1; }); });
+  ((st.portfolio && st.portfolio.positions) || []).forEach(function (p) { tickers[String(p.ticker).toUpperCase()] = 1; });
+  var q = getQuotes_(Object.keys(tickers)).quotes, px = {};
+  Object.keys(q).forEach(function (k) { px[k] = q[k].price; });
+  return { signals: signals, targets: targets, px: px };
+}
+function planGet_() {
+  var st = readState_(), c = planCompute_(st);
+  var usTotal = (st.portfolio && st.portfolio.totalPortfolioValue) || bookValue(st.portfolio);
+  var pcts = null;
+  if (st.plan) { pcts = {}; st.plan.sleeves.forEach(function (sl) { pcts[sl.id] = sl.pct; }); }
+  return {
+    plan: st.plan ? planStatus(st.plan, c.px) : null,
+    proposals: st.plan ? proposeOrders(st.plan, c.targets, c.px) : [],
+    transition: transition(c.targets, pcts, st.plan ? st.plan.capital : usTotal, (st.portfolio || {}).positions, c.px),
+    signals: c.signals, targets: c.targets, sleeves: DEFAULT_SLEEVES, suggestCapital: Math.round(usTotal)
+  };
+}
+function planStart_(capital, pcts) {
+  var spy = getQuotes_(['SPY']).quotes.SPY;
+  var plan;
+  try { plan = startPlan(Number(capital), pcts || {}, new Date().toISOString(), spy ? spy.price : null); }
+  catch (e) { throw apiError_('bad_request', e.message); }
+  setState_({ plan: plan });
+  return planGet_();
+}
+function planApply_(orders) {
+  var st = readState_();
+  if (!st.plan) throw apiError_('no_plan', 'עוד אין תוכנית');
+  var c = planCompute_(st);
+  var res = applyPlanOrders(st.plan, orders || [], proposeOrders(st.plan, c.targets, c.px));
+  setState_({ plan: res.plan });
+  var out = planGet_();
+  out.done = res.done;
+  return out;
+}
+
+/* ---------- Interactive Brokers: read-only Flex statement ---------- */
+function flexSync_(save) {
+  var token = secret_('IBKR_FLEX_TOKEN'), query = secret_('IBKR_FLEX_QUERY');
+  if (!token || !query) throw apiError_('ibkr_off', 'חסר טוקן Flex או מספר שאילתה. מכניסים אותם בלשונית אסטרטגיות.');
+  var opts = { muteHttpExceptions: true, headers: { 'User-Agent': 'SwingPulse/1.0' } };
+  var send = parseFlexSend(UrlFetchApp.fetch(flexSendUrl(token, query), opts).getContentText());
+  if (!send.ok) throw apiError_('ibkr_failed', 'Interactive Brokers: ' + send.message);
+  var xml = null;
+  for (var i = 0; i < 6; i++) {
+    Utilities.sleep(i ? 4000 : 2500);
+    var body = UrlFetchApp.fetch(flexGetUrl(token, send.ref), opts).getContentText();
+    if (flexPending(body)) continue;
+    xml = body; break;
+  }
+  if (!xml) throw apiError_('ibkr_pending', 'Interactive Brokers עוד מכין את הדוח. נסו שוב בעוד דקה.');
+  var f;
+  try { f = parseFlexStatement(xml); } catch (e) { throw apiError_('ibkr_failed', e.message); }
+  var us = recomputePortfolio(Object.assign({ importedAt: new Date().toISOString(), meta: { source: 'ibkr', accountId: f.accountId } }, f.us));
+  var il = f.il.positions.length ? repairILBook(recomputePortfolio(Object.assign({ market: 'IL', importedAt: new Date().toISOString(), meta: { source: 'ibkr' } }, f.il))).book || null : null;
+  if (save) {
+    var patch = { portfolio: us };
+    if (il) patch.portfolioIL = il;
+    setState_(patch);
+  }
+  return { accountId: f.accountId ? String(f.accountId).replace(/.(?=.{3})/g, '•') : null, to: f.to, us: { n: us.positions.length, cash: us.cashBalance, total: us.totalPortfolioValue },
+    il: il ? { n: il.positions.length, total: il.totalPortfolioValue } : null, skipped: f.skipped, saved: !!save };
 }
 
 
@@ -2182,16 +2279,21 @@ const TASE_SYMBOLS = {
   'שיכון ובינוי': 'SKBN.TA', 'אלוני חץ': 'ALHE.TA',
   'מנורה מבטחים': 'MMHD.TA', 'כלל עסקי ביטוח': 'CLIS.TA',
   'אל על': 'ELAL.TA', 'פז': 'PZOL.TA', 'פז נפט': 'PZOL.TA',
-  'ת"א 35': 'TA35.TA', 'ת"א-35': 'TA35.TA', 'תא 35': 'TA35.TA',
-  'ת"א 125': 'TA125.TA', 'ת"א-125': 'TA125.TA',
 };
+// Index names (ת"א 35, ת"א 125) are NOT symbols here: what people hold is a fund that tracks the index
+// ("מחקה ת"א 35 MTF"), and the index's own quote (TA35.TA) is in points, not the fund's price.
+const FUND_RE = /מחקה|תכלית|קסם|MTF|ETF|קרן|(?:^|\s)סל(?:\s|$)|\bסל\b/i;
+const INDEX_RE = /^TA-?\d+(\.TA)?$/;            // TA35, TA125.TA…: an index, not something you can hold
 
 /** Best symbol for an Israeli holding: a symbol the model gave, else the name looked up, else the security number. */
 function taseSymbol({ ticker, companyName, securityNumber } = {}) {
-  const t = String(ticker || '').trim().toUpperCase().replace(/^TASE:/, '');
+  let t = String(ticker || '').trim().toUpperCase().replace(/^TASE:/, '');
+  if (INDEX_RE.test(t)) t = '';
   if (/^[A-Z][A-Z0-9]{0,9}\.TA$/.test(t)) return t;
   if (/^[A-Z][A-Z0-9]{0,9}$/.test(t) && t.length >= 2) return `${t}.TA`;
   const name = String(companyName || '').replace(/\s+/g, ' ').trim();
+  const secNo = String(securityNumber || ticker || '').replace(/\D/g, '');
+  if (FUND_RE.test(name) && secNo.length >= 5) return secNo;            // a fund: its own security number, never a company in its name
   if (TASE_SYMBOLS[name]) return TASE_SYMBOLS[name];
   const hit = Object.keys(TASE_SYMBOLS).filter(k => k.length >= 3 && name.includes(k)).sort((a, b) => b.length - a.length)[0];
   if (hit) return TASE_SYMBOLS[hit];
@@ -2351,7 +2453,7 @@ function prepareILChunk(chunk) {
     const sym = taseSymbol({ ticker: raw.ticker, companyName: raw.companyName });
     if (fixed) notes.push(`${raw.companyName || raw.ticker}: המחירים הופיעו באגורות והומרו לשקלים.`);
     if (sym && sym !== raw.ticker && !/\.TA$/.test(sym) && !/^\d+$/.test(sym)) notes.push(`${raw.companyName || raw.ticker}: לא נמצא סימול בורסה, נשמר לפי השם.`);
-    return { ...position, ticker: sym || raw.ticker, currency: 'ILS' };
+    return { ...position, ticker: sym || (INDEX_RE.test(String(raw.ticker || '').toUpperCase()) ? raw.companyName : raw.ticker), currency: 'ILS' };
   });
   return { ...chunk, currency: 'ILS', positions, warnings: [...(chunk.warnings || []), ...notes] };
 }
@@ -2387,7 +2489,15 @@ function isTaseOpen(d = new Date()) {
   return mins >= 599 && mins < (day === 'Fri' ? 830 : 1045);
 }
 
-return { MARKETS, MARKET_CURRENCY, FX_SYMBOL, FX_FALLBACK, marketOf, bookKey, TASE_SYMBOLS, taseSymbol, normalizeAgorot, repairILBook, fxRate, convert, combineBooks, tradesByMarket, EXTRACTION_PROMPT_IL, prepareILChunk, booksOf, emptyBook, bothBooksForPrompt, digestInput, isTaseOpen };
+/** A live quote that is far from the price we already have is someone else's security (an index, a wrong symbol): keep ours. */
+function quoteFits(oldPrice, livePrice) {
+  const a = Number(oldPrice), b = Number(livePrice);
+  if (!(a > 0) || !(b > 0)) return true;
+  const r = b / a;
+  return r < 4 && r > 0.25;
+}
+
+return { MARKETS, MARKET_CURRENCY, FX_SYMBOL, FX_FALLBACK, marketOf, bookKey, TASE_SYMBOLS, taseSymbol, normalizeAgorot, repairILBook, fxRate, convert, combineBooks, tradesByMarket, EXTRACTION_PROMPT_IL, prepareILChunk, booksOf, emptyBook, bothBooksForPrompt, digestInput, isTaseOpen, quoteFits };
 })();
 var MARKETS = __markets.MARKETS;
 var MARKET_CURRENCY = __markets.MARKET_CURRENCY;
@@ -2410,6 +2520,7 @@ var emptyBook = __markets.emptyBook;
 var bothBooksForPrompt = __markets.bothBooksForPrompt;
 var digestInput = __markets.digestInput;
 var isTaseOpen = __markets.isTaseOpen;
+var quoteFits = __markets.quoteFits;
 
 /* ---------------- lib/track.js ---------------- */
 var __track = (function () {
@@ -2584,4 +2695,234 @@ var BT_DAYS = __track.BT_DAYS;
 var backtest = __track.backtest;
 var pricesFromBooks = __track.pricesFromBooks;
 var usTickers = __track.usTickers;
+
+/* ---------------- lib/plan.js ---------------- */
+var __plan = (function () {
+// The four-part plan (core / trend / rotation / AI picks), tracked on paper until a broker is connected. Pure functions — unit-tested.
+
+const PLAN_ETFS = ['SPY', 'QQQ', 'RSP', 'MTUM', 'USMV'];
+const DEFAULT_SLEEVES = [
+  { id: 'core', name: 'ליבה: מדד', pct: 50, how: 'S&P 500, קונים ולא נוגעים.' },
+  { id: 'trend', name: 'כלל מגמה', pct: 20, how: 'S&P 500 ו-Nasdaq-100, כל אחד רק כשהוא מעל ממוצע 200 יום. מתחת: מזומן.' },
+  { id: 'rotation', name: 'רוטציה חודשית', pct: 15, how: 'פעם בחודש: מה שעלה הכי הרבה בחצי שנה מבין RSP (משקל שווה), MTUM (מומנטום), USMV (תנודתיות נמוכה).' },
+  { id: 'ai', name: 'מניות בחירה (AI)', pct: 15, how: 'עד 5 מניות שהסריקה האחרונה ממליצה לחזק, משקל שווה. ניסוי, נמדד מול S&P.' },
+];
+const MIN_ORDER = 20;          // dollars: smaller differences are not worth a trade
+const r2 = x => Math.round(x * 100) / 100;
+const r4 = x => Math.round(x * 1e4) / 1e4;
+const f4 = x => Math.floor(x * 1e4) / 1e4;   // buys round down so they never spend more than the cash
+
+/** Trend and momentum numbers from daily closes ({t, c} ascending). */
+function signalOf(closes) {
+  if (!Array.isArray(closes) || closes.length < 130) return null;
+  const c = closes.map(x => x.c), last = c[c.length - 1];
+  const n = Math.min(200, c.length);
+  const ma200 = c.slice(-n).reduce((s, x) => s + x, 0) / n;
+  return { price: last, ma200: r2(ma200), above: last > ma200, ret6m: r2(100 * (last / c[c.length - 127] - 1)), full: c.length >= 200 };
+}
+
+/** Target weights per sleeve: { sleeveId: { TICKER: weight } }. CASH is allowed. */
+function targetsOf(signals, digest, books) {
+  const s = signals || {};
+  const trend = {};
+  for (const t of ['SPY', 'QQQ']) trend[s[t] && s[t].above ? t : 'CASH'] = (trend[s[t] && s[t].above ? t : 'CASH'] || 0) + 0.5;
+  const rot = ['RSP', 'MTUM', 'USMV'].filter(t => s[t]).sort((a, b) => s[b].ret6m - s[a].ret6m)[0];
+  const held = new Set(((books && books.positions) || []).map(p => String(p.ticker).toUpperCase()));
+  const conf = { high: 3, medium: 2, low: 1 };
+  const picks = ((digest && digest.positions) || [])
+    .filter(v => v.action === 'ADD' && !/\.TA$|\.CVR$/.test(v.ticker))
+    .sort((a, b) => (conf[b.confidence] || 0) - (conf[a.confidence] || 0) || (held.has(b.ticker) - held.has(a.ticker)))
+    .slice(0, 5).map(v => v.ticker);
+  const ai = {};
+  for (const t of picks) ai[t] = 1 / picks.length;
+  if (!picks.length) ai.SPY = 1;                         // no clear picks: wait in the index, not in cash
+  return { core: { SPY: 1 }, trend, rotation: rot && s[rot].ret6m > 0 ? { [rot]: 1 } : { CASH: 1 }, ai };
+}
+
+/** A new plan: every sleeve starts as cash and buys its targets on the first approval. */
+function startPlan(capital, pcts, at = new Date().toISOString(), spy = null) {
+  const total = DEFAULT_SLEEVES.reduce((s, x) => s + (Number(pcts && pcts[x.id]) >= 0 ? Number(pcts[x.id]) : x.pct), 0);
+  if (!(capital > 0)) throw new Error('סכום התחלה חסר');
+  if (Math.abs(total - 100) > 0.5) throw new Error('האחוזים צריכים להסתכם ל-100');
+  return {
+    startAt: at, capital: r2(capital), spyStart: spy,
+    sleeves: DEFAULT_SLEEVES.map(x => {
+      const pct = Number(pcts && pcts[x.id]) >= 0 ? Number(pcts[x.id]) : x.pct;
+      return { id: x.id, pct, start: r2(capital * pct / 100), cash: r2(capital * pct / 100), holdings: {} };
+    }),
+    log: [],
+  };
+}
+
+const sleeveValue = (sl, px) => sl.cash + Object.entries(sl.holdings).reduce((s, [t, sh]) => s + sh * (px[t] || 0), 0);
+
+/** Orders that bring each sleeve to its targets at today's prices. */
+function proposeOrders(plan, targets, px) {
+  const out = [];
+  for (const sl of plan.sleeves) {
+    const tgt = targets[sl.id] || {};
+    const value = sleeveValue(sl, px);
+    const tickers = new Set([...Object.keys(sl.holdings), ...Object.keys(tgt)].filter(t => t !== 'CASH'));
+    for (const t of tickers) {
+      if (!(px[t] > 0)) continue;
+      const want = value * (tgt[t] || 0), have = (sl.holdings[t] || 0) * px[t], diff = want - have;
+      if (Math.abs(diff) < MIN_ORDER) continue;
+      const shares = diff < 0 && !tgt[t] ? sl.holdings[t] : diff > 0 ? f4(diff / px[t]) : r4(-diff / px[t]);
+      out.push({ sleeve: sl.id, ticker: t, side: diff > 0 ? 'BUY' : 'SELL', shares, price: px[t], amount: r2(shares * px[t]) });
+    }
+  }
+  return out.sort((a, b) => (a.side === 'SELL' ? 0 : 1) - (b.side === 'SELL' ? 0 : 1));   // sells first: they fund the buys
+}
+
+/** Apply approved orders on paper. Only orders that match a current proposal (same sleeve, ticker, side) are taken. */
+function applyPlanOrders(plan, picked, proposals, at = new Date().toISOString()) {
+  const p = JSON.parse(JSON.stringify(plan));
+  const want = new Set((picked || []).map(o => `${o.sleeve}|${o.ticker}|${o.side}`));
+  const done = [];
+  for (const o of proposals) {
+    if (!want.has(`${o.sleeve}|${o.ticker}|${o.side}`)) continue;
+    const sl = p.sleeves.find(x => x.id === o.sleeve);
+    if (!sl) continue;
+    if (o.side === 'SELL') {
+      const sh = Math.min(o.shares, sl.holdings[o.ticker] || 0);
+      sl.holdings[o.ticker] = r4((sl.holdings[o.ticker] || 0) - sh);
+      if (sl.holdings[o.ticker] <= 1e-4) delete sl.holdings[o.ticker];
+      sl.cash = r2(sl.cash + sh * o.price);
+      done.push({ ...o, shares: sh, at });
+    } else {
+      const sh = f4(Math.min(o.shares, sl.cash / o.price));
+      if (sh <= 0) continue;
+      sl.holdings[o.ticker] = r4((sl.holdings[o.ticker] || 0) + sh);
+      sl.cash = r2(sl.cash - sh * o.price);
+      done.push({ ...o, shares: sh, amount: r2(sh * o.price), at });
+    }
+  }
+  p.log = done.concat(p.log || []).slice(0, 200);
+  return { plan: p, done };
+}
+
+/** Values and returns per sleeve and in total, against SPY since the start. */
+function planStatus(plan, px) {
+  const sleeves = plan.sleeves.map(sl => {
+    const value = sleeveValue(sl, px);
+    const meta = DEFAULT_SLEEVES.find(x => x.id === sl.id) || {};
+    return { id: sl.id, name: meta.name, how: meta.how, pct: sl.pct, start: sl.start, cash: sl.cash, holdings: sl.holdings, value: r2(value), ret: r2(100 * (value / sl.start - 1)) };
+  });
+  const value = sleeves.reduce((s, x) => s + x.value, 0);
+  const spyRet = plan.spyStart && px.SPY ? r2(100 * (px.SPY / plan.spyStart - 1)) : null;
+  return { startAt: plan.startAt, capital: plan.capital, value: r2(value), ret: r2(100 * (value / plan.capital - 1)), spyRet, sleeves, log: (plan.log || []).slice(0, 30) };
+}
+
+/**
+ * Moving the current portfolio to the plan: dollars to sell and to buy per ticker.
+ * targets × capital × sleeve pct, against what the books hold now.
+ */
+function transition(targets, pcts, capital, positions, px) {
+  const want = {};
+  for (const x of DEFAULT_SLEEVES) {
+    const pct = (pcts && pcts[x.id] != null ? pcts[x.id] : x.pct) / 100;
+    for (const [t, w] of Object.entries(targets[x.id] || {})) if (t !== 'CASH') want[t] = (want[t] || 0) + capital * pct * w;
+  }
+  const have = {};
+  for (const p of positions || []) {
+    const t = String(p.ticker).toUpperCase();
+    if (/\.TA$/.test(t)) continue;                    // the Tel Aviv book stays as it is
+    have[t] = (have[t] || 0) + Number(p.shares) * (px[t] || Number(p.currentPrice) || 0);
+  }
+  const sell = [], buy = [];
+  for (const t of new Set([...Object.keys(want), ...Object.keys(have)])) {
+    const d = (want[t] || 0) - (have[t] || 0);
+    if (Math.abs(d) < MIN_ORDER) continue;
+    (d > 0 ? buy : sell).push({ ticker: t, amount: r2(Math.abs(d)), all: !want[t] });
+  }
+  return { sell: sell.sort((a, b) => b.amount - a.amount), buy: buy.sort((a, b) => b.amount - a.amount) };
+}
+
+/** A book's value when no total was stored: positions at their prices plus cash. */
+const bookValue = b => (b ? (b.positions || []).reduce((s, p) => s + (Number(p.shares) || 0) * (Number(p.currentPrice) || 0), 0) + (Number(b.cashBalance) || 0) : 0);
+
+return { PLAN_ETFS, DEFAULT_SLEEVES, signalOf, targetsOf, startPlan, proposeOrders, applyPlanOrders, planStatus, transition, bookValue };
+})();
+var PLAN_ETFS = __plan.PLAN_ETFS;
+var DEFAULT_SLEEVES = __plan.DEFAULT_SLEEVES;
+var signalOf = __plan.signalOf;
+var targetsOf = __plan.targetsOf;
+var startPlan = __plan.startPlan;
+var proposeOrders = __plan.proposeOrders;
+var applyPlanOrders = __plan.applyPlanOrders;
+var planStatus = __plan.planStatus;
+var transition = __plan.transition;
+var bookValue = __plan.bookValue;
+
+/* ---------------- lib/flex.js ---------------- */
+var __flex = (function () {
+// Interactive Brokers Flex Web Service (read-only): request a statement, then parse positions and cash. Pure functions — unit-tested.
+
+const FLEX_BASE = 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService';
+const flexSendUrl = (token, query) => `${FLEX_BASE}/SendRequest?t=${encodeURIComponent(token)}&q=${encodeURIComponent(query)}&v=3`;
+const flexGetUrl = (token, ref) => `${FLEX_BASE}/GetStatement?t=${encodeURIComponent(token)}&q=${encodeURIComponent(ref)}&v=3`;
+
+const tag = (xml, name) => { const m = String(xml).match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`)); return m ? m[1].trim() : null; };
+const attrs = s => { const o = {}; for (const m of String(s).matchAll(/([A-Za-z_][\w]*)="([^"]*)"/g)) o[m[1]] = m[2].replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>'); return o; };
+const rows = (xml, name) => [...String(xml).matchAll(new RegExp(`<${name}\\s([^>]*?)/?>`, 'g'))].map(m => attrs(m[1]));
+const num = v => (v === '' || v == null || !Number.isFinite(+v) ? null : +v);
+
+/** SendRequest answer → { ok, ref } or { ok: false, code, message }. */
+function parseFlexSend(xml) {
+  const status = tag(xml, 'Status');
+  if (status === 'Success') return { ok: true, ref: tag(xml, 'ReferenceCode') };
+  return { ok: false, code: tag(xml, 'ErrorCode'), message: tag(xml, 'ErrorMessage') || 'Flex: בקשה נכשלה' };
+}
+
+/** GetStatement answer still being generated? (IBKR error 1019: "Statement generation in progress") */
+const flexPending = xml => /<ErrorCode>1019<\/ErrorCode>|generation in progress/i.test(String(xml));
+
+/**
+ * A Flex statement (XML) → the app's two books.
+ * Stocks and ETFs only; Tel Aviv listings get a .TA symbol and their price in shekels (IBKR quotes TASE in agorot).
+ */
+function parseFlexStatement(xml) {
+  const s = String(xml);
+  if (!/<FlexQueryResponse|<FlexStatements?[\s>]/.test(s)) {
+    const err = tag(s, 'ErrorMessage');
+    throw new Error(err ? `Flex: ${err}` : 'Flex: תשובה לא מוכרת');
+  }
+  const st = rows(s, 'FlexStatement')[0] || {};
+  const us = [], il = [], skipped = [];
+  for (const r of rows(s, 'OpenPosition')) {
+    if (r.levelOfDetail && r.levelOfDetail !== 'SUMMARY') continue;
+    if (r.assetCategory && !['STK', 'ETF', 'FUND'].includes(r.assetCategory)) { skipped.push(r.symbol); continue; }
+    const shares = num(r.position);
+    if (!shares) continue;
+    const tase = r.listingExchange === 'TASE' || r.currency === 'ILS' || r.currency === 'ILA';
+    const k = r.currency === 'ILA' ? 0.01 : 1;          // agorot → shekels; other TASE quirks are fixed later by repairILBook
+    const mark = num(r.markPrice), cost = num(r.costBasisPrice), value = num(r.positionValue);
+    const p = {
+      ticker: tase ? `${String(r.symbol).replace(/\.TA$/, '')}.TA` : String(r.symbol).trim().replace(/ /g, '.'),
+      companyName: r.description || r.symbol, shares,
+      avgPrice: cost != null ? cost * k : null, currentPrice: mark != null ? mark * k : null,
+      marketValue: value != null ? value * k : null, currency: tase ? 'ILS' : 'USD',
+    };
+    (tase ? il : us).push(p);
+  }
+  // cash: the base-currency summary, else the USD and ILS lines
+  const cash = rows(s, 'CashReportCurrency');
+  const line = c => cash.find(r => r.currency === c);
+  const usd = num((line('USD') || {}).endingCash), ils = num((line('ILS') || {}).endingCash), base = num((line('BASE_SUMMARY') || {}).endingCash);
+  return {
+    accountId: st.accountId || null, from: st.fromDate || null, to: st.toDate || null, generatedAt: st.whenGenerated || null,
+    us: { currency: 'USD', cashBalance: usd != null ? usd : (base != null && !il.length ? base : 0), positions: us },
+    il: { currency: 'ILS', cashBalance: ils || 0, positions: il },
+    skipped,
+  };
+}
+
+return { FLEX_BASE, flexSendUrl, flexGetUrl, parseFlexSend, flexPending, parseFlexStatement };
+})();
+var FLEX_BASE = __flex.FLEX_BASE;
+var flexSendUrl = __flex.flexSendUrl;
+var flexGetUrl = __flex.flexGetUrl;
+var parseFlexSend = __flex.parseFlexSend;
+var flexPending = __flex.flexPending;
+var parseFlexStatement = __flex.parseFlexStatement;
 
