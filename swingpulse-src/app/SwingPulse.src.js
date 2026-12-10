@@ -286,7 +286,7 @@ function quoteFits(oldPrice, livePrice) {
 // SwingPulse.jsx
 import { Component, Suspense, createContext, lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-var APP_VERSION = "6.11.0";
+var APP_VERSION = "6.12.0";
 var APP_ENGINE = "Gemini Core";
 function resolveApiBase() {
   if (typeof window === "undefined" || !window.location) return "http://localhost:5001";
@@ -3372,6 +3372,61 @@ function TableTab({ portfolio, rows, stats, verdictOf, digestState, sort, setSor
     ] })
   ] });
 }
+/* ---------- moving from the personal server (Google Sheets, ~2-5 s per request) to the Google-account server ---------- */
+async function gasDirect(fn, ...args) {
+  const r = await fetch(REMOTE_API, { method: "POST", body: JSON.stringify({ t: getToken(), fn, args }), redirect: "follow", cache: "no-store" });
+  const j = await r.json().catch(() => null);
+  if (!j || !j.ok) throw Object.assign(new Error(j?.error?.message || "השרת האישי לא ענה"), { code: j?.error?.code || "server_error" });
+  return j.result;
+}
+function MoveSection() {
+  const [st, setSt] = useState({ busy: false, step: "", done: null, error: "" });
+  const hasCode = !!getToken() && !!REMOTE_API;
+  if (!SB || SANDBOX || !hasCode) return null;
+  const card = "flex flex-col gap-2 rounded-2xl border border-[color:var(--accent-line)] bg-[color:var(--accent-bg)] p-5";
+  if (!isCloud()) {
+    return /* @__PURE__ */ jsxs("section", { className: card, children: [
+      /* @__PURE__ */ jsx("h3", { className: "font-semibold", children: "מעבר לשרת המהיר" }),
+      /* @__PURE__ */ jsx("p", { className: "text-sm text-[color:var(--fg-2)]", children: "השרת האישי (Google Sheets) עונה תוך 2-5 שניות לכל בקשה. שרת חשבון Google עונה מהר בהרבה. מתחברים עם Google, ואז במסך הזה מעבירים את כל הנתונים בלחיצה. הקוד האישי נשאר בטלפון עד שתסיים." }),
+      /* @__PURE__ */ jsx("button", { type: "button", onClick: () => startGoogleLogin(), className: "min-h-11 self-start rounded-xl bg-[color:var(--inverse)] px-4 font-semibold text-[color:var(--inverse-fg)]", children: "התחברות עם Google" })
+    ] });
+  }
+  async function move() {
+    setSt({ busy: true, step: "מוריד את הנתונים מהשרת האישי…", done: null, error: "" });
+    try {
+      const data = await gasDirect("exportData");
+      setSt((x) => ({ ...x, step: "מעלה לחשבון Google…" }));
+      const res = await rpc("importData", { state: data.state || {}, demo: data.demo || null });
+      setSt((x) => ({ ...x, step: "עוצר את הסוכן של השרת האישי (שלא יהיו התראות כפולות)…" }));
+      let paused = true;
+      try {
+        await gasDirect("pauseAgent");
+      } catch {
+        paused = false;
+      }
+      setSt({ busy: false, step: "", done: { ...res, paused }, error: "" });
+    } catch (e) {
+      setSt({ busy: false, step: "", done: null, error: e.message || "ההעברה נכשלה" });
+    }
+  }
+  function finish() {
+    setToken("");
+    window.location.reload();
+  }
+  return /* @__PURE__ */ jsxs("section", { className: card, children: [
+    /* @__PURE__ */ jsx("h3", { className: "font-semibold", children: "העברת הנתונים מהשרת האישי" }),
+    !st.done && /* @__PURE__ */ jsx("p", { className: "text-sm text-[color:var(--fg-2)]", children: "מעתיק את התיק האמיתי, התיק בתל אביב, הדמו, ההגדרות, ההתראות, התוכנית ומדד האמינות לחשבון Google. מה שיש כרגע בחשבון Google יוחלף (נשמר עותק גיבוי אחד). מפתח Gemini וטלגרם לא עוברים: מכניסים אותם מחדש בחיבורים למטה." }),
+    !st.done && /* @__PURE__ */ jsx("button", { type: "button", onClick: move, disabled: st.busy, className: "min-h-11 self-start rounded-xl bg-[color:var(--inverse)] px-4 font-semibold text-[color:var(--inverse-fg)] disabled:opacity-50", children: st.busy ? "מעביר…" : "להעביר עכשיו" }),
+    st.step && /* @__PURE__ */ jsx("p", { className: "text-sm text-[color:var(--fg-3)]", children: st.step }),
+    st.error && /* @__PURE__ */ jsx("p", { className: "text-sm text-[color:var(--down)]", children: st.error }),
+    st.done && /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-2 text-sm", children: [
+      /* @__PURE__ */ jsx("p", { children: `הועבר: ${st.done.positions} ניירות, ${st.done.state.length} סוגי נתונים${st.done.demo.length ? " ותיק הדמו" : ""}.` }),
+      /* @__PURE__ */ jsx("p", { className: "text-[color:var(--fg-3)]", children: st.done.paused ? "הסוכן של השרת האישי נעצר. הנתונים שם נשארים כגיבוי." : "לא הצלחתי לעצור את הסוכן של השרת האישי. אפשר לעצור אותו בעורך Apps Script ← מפעילים." }),
+      /* @__PURE__ */ jsx("button", { type: "button", onClick: finish, className: "min-h-11 self-start rounded-xl bg-[color:var(--inverse)] px-4 font-semibold text-[color:var(--inverse-fg)]", children: "לסיים ולעבור לשרת המהיר" })
+    ] })
+  ] });
+}
+
 function SecretsSection({ health, onHealth }) {
   const [key, setKey] = useState("");
   const [tgToken, setTgToken] = useState("");
@@ -3532,6 +3587,7 @@ function SettingsTab({ settings, setSettings, nextRun, now, health, serverOk, on
   }
   return /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-4", children: [
     /* @__PURE__ */ jsx("h2", { className: "text-lg font-bold", children: "הגדרות סוכנים והתראות" }),
+    REMOTE && /* @__PURE__ */ jsx(MoveSection, {}),
     (GAS || REMOTE) && /* @__PURE__ */ jsx(SecretsSection, { health, onHealth }),
     REMOTE && /* @__PURE__ */ jsx(PushSection, { health }),
     /* @__PURE__ */ jsxs("div", { className: "grid gap-4 lg:grid-cols-2", children: [

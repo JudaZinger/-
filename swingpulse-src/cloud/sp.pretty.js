@@ -818,7 +818,7 @@ function tr(e, t) {
   let s = i / r;
   return s < 4 && s > 0.25;
 }
-var nr = "6.11.0", mt = "gemini-flash-latest", rr = ["gemini-flash-lite-latest", "gemini-2.5-flash"], eo = "mailto:swingpulse@users.noreply.github.com", to = ["https://judazinger.github.io"], gt = (e = {}) => ({ ...ct, ...e || {}, alertTypes: { ...ct.alertTypes, ...e && e.alertTypes || {} } }), v = (e, t) => Object.assign(new Error(String(t || e).slice(0, 400)), { code: e }), _e = (e) => JSON.parse(JSON.stringify(e)), C = () => (/* @__PURE__ */ new Date()).toISOString(), no = (e) => new Promise((t) => setTimeout(t, e)), ro = 3e6, oo = 14e6, so = ["image/jpeg", "image/png", "image/webp"], io = /^https:\/\/([a-z0-9-]+\.)*(fcm\.googleapis\.com|push\.apple\.com|push\.services\.mozilla\.com|notify\.windows\.com|wns2?-[a-z0-9-]+\.notify\.windows\.com)\//;
+var nr = "6.12.0", mt = "gemini-flash-latest", rr = ["gemini-flash-lite-latest", "gemini-2.5-flash"], eo = "mailto:swingpulse@users.noreply.github.com", to = ["https://judazinger.github.io"], gt = (e = {}) => ({ ...ct, ...e || {}, alertTypes: { ...ct.alertTypes, ...e && e.alertTypes || {} } }), v = (e, t) => Object.assign(new Error(String(t || e).slice(0, 400)), { code: e }), _e = (e) => JSON.parse(JSON.stringify(e)), C = () => (/* @__PURE__ */ new Date()).toISOString(), no = (e) => new Promise((t) => setTimeout(t, e)), ro = 3e6, oo = 14e6, so = ["image/jpeg", "image/png", "image/webp"], io = /^https:\/\/([a-z0-9-]+\.)*(fcm\.googleapis\.com|push\.apple\.com|push\.services\.mozilla\.com|notify\.windows\.com|wns2?-[a-z0-9-]+\.notify\.windows\.com)\//;
 function ao(e) {
   let t = String(e).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
   return JSON.parse(t);
@@ -1292,6 +1292,18 @@ function ir({ env: e = {}, store: t, fetchImpl: r = fetch, crypto: i }) {
   }, async health(n) {
     let o = Pt(n, await t.aiUsed(n.user.id).catch(() => 0));
     return o.vapidPublicKey = (await At()).publicKey, o;
+  }, importData(n, o) {
+    // moving from the personal server (Google Sheets): its full export replaces this account's data; the previous state is kept once
+    if (!o || typeof o != "object" || !o.state || typeof o.state != "object") throw v("bad_request", "\u05E7\u05D5\u05D1\u05E5 \u05D9\u05D9\u05E6\u05D5\u05D0 \u05DC\u05D0 \u05EA\u05E7\u05D9\u05DF");
+    if (JSON.stringify(o).length > 25e5) throw v("too_big", "\u05D4\u05E0\u05EA\u05D5\u05E0\u05D9\u05DD \u05D2\u05D3\u05D5\u05DC\u05D9\u05DD \u05DE\u05D3\u05D9.");
+    n.db.backup = { at: C(), state: _e(n.db.state) }, _(n, "backup");
+    let st = {};
+    for (let f of ["portfolio", "portfolioIL", "digest", "settings", "alerts", "meta", "orders", "track", "plan"]) f in o.state && (st[f] = o.state[f]);
+    O(n, st);
+    let dm = {};
+    if (o.demo && typeof o.demo == "object") for (let f of ["portfolio", "portfolioIL", "zero", "digest", "orders", "history"]) f in o.demo && (dm[f] = o.demo[f]);
+    Object.keys(dm).length && R(n, dm);
+    return { state: Object.keys(st), demo: Object.keys(dm), positions: ((st.portfolio || {}).positions || []).length + ((st.portfolioIL || {}).positions || []).length };
   }, async boot(n, o) {
     return { health: await Re.health(n), state: _e(n.db.state), demo: o === "demo" ? F(n) : null };
   }, async rum(n, o) {

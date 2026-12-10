@@ -97,7 +97,7 @@ if (await ta.count()) {
 // speed panel + RUM
 await page.locator('nav button', { hasText: 'הגדרות' }).first().click(); await page.waitForTimeout(800);
 await page.locator('button', { hasText: 'להציג' }).first().click().catch(() => errors.push('no speed panel')); await page.waitForTimeout(800);
-console.log('speed panel:', (await page.locator('section', { hasText: 'מהירות האפליקציה' }).innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160));
+console.log('move card:', await page.locator('text=מעבר לשרת המהיר').count()); console.log('speed panel:', (await page.locator('section', { hasText: 'מהירות האפליקציה' }).innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160));
 await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
 await page.waitForTimeout(800);
 console.log('rum sample sent:', JSON.stringify(rum).slice(0, 260));

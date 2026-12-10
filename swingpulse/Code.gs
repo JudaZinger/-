@@ -8,7 +8,7 @@
    Secrets live in Script Properties (only the owner can read them).
    =================================================================================== */
 
-var GAS_VERSION = '6.11.0';
+var GAS_VERSION = '6.12.0';
 var DEFAULT_MODEL = 'gemini-flash-latest';
 var FALLBACK_MODELS = ['gemini-flash-lite-latest', 'gemini-2.5-flash'];
 var CELL_MAX = 45000;                 // a Sheets cell holds 50,000 characters; keep a margin
@@ -35,6 +35,9 @@ var RPC = {
   boot: function (mode) { return { health: apiHealth(), state: readState_(), demo: mode === 'demo' ? bootDemo_() : null }; },
   rum: function (sample) { return saveRum_(sample); },
   rumSummary: function () { return rumSummary_(); },
+  // after moving to the Google-account server: stop this server's 15-minute agent (no double alerts); resume brings it back
+  pauseAgent: function () { ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'agentTick') ScriptApp.deleteTrigger(t); }); return { agent: agentInstalled_() }; },
+  resumeAgent: function () { ensureAgent_(); return { agent: agentInstalled_() }; },
   exportData: function () { return { exportedAt: new Date().toISOString(), state: readState_(), demo: readDemo_() }; },
   putState: function (patch) { return setState_(patch || {}); },
   quotes: function (tickers) { return quotesWithFx_(tickers || []); },

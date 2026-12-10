@@ -43,3 +43,6 @@ console.log('unknown fn:', bad.j.error?.code);
 await call('putState', [{ portfolio: { currency: 'USD', cashBalance: 1, positions: [...Array(40).keys()].map(i => ({ ticker: 'T' + i, shares: 1, avgPrice: 10, currentPrice: 11, companyName: 'Company number ' + i })) } }]);
 const big = await call('boot', ['live'], true);
 console.log('gzip boot:', big.enc, big.size, 'bytes; positions', big.j.result.state.portfolio.positions.length, 'raw', JSON.stringify(big.j).length);
+const imp = await call('importData', [{ state: { portfolio: { currency: 'USD', cashBalance: 5, positions: [{ ticker: 'NVDA', shares: 2, avgPrice: 1, currentPrice: 2 }] }, plan: { capital: 100 }, track: [{ t: 'NVDA' }], settings: { strategy: 'trend' } }, demo: { zero: { at: 'x' }, history: [] } }]);
+const after = await call('boot', ['demo']);
+console.log('import:', JSON.stringify(imp.j.result), 'plan:', !!after.j.result.state.plan, 'track:', (after.j.result.state.track || []).length, 'strategy:', after.j.result.state.settings.strategy, 'demo zero:', !!after.j.result.demo.zero, 'backup kept:', !!rows.users.db.backup);
