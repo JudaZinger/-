@@ -1643,6 +1643,8 @@ function Segmented({ options, value, onChange, ariaLabel, className = "", itemCl
           role: "tab",
           "aria-selected": on,
           "data-active": on,
+          "aria-label": o.ariaLabel,
+          title: o.ariaLabel,
           onClick: () => onChange(o.id),
           className: `relative z-[1] ${itemClass} ${on ? activeClass : idleClass}`,
           children: render ? render(o, on) : o.label
@@ -5976,12 +5978,11 @@ function SwingPulseApp() {
               value: tab,
               onChange: setTab,
               className: "ms-2 hidden rounded-xl border border-[color:var(--line)] bg-[color:var(--inset)] p-1 md:flex",
-              itemClass: "flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm",
-              options: TABS,
+              itemClass: "flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-sm",
+              options: TABS.map((t) => ({ ...t, ariaLabel: t.label })),
               render: (t) => /* @__PURE__ */ jsxs(Fragment, { children: [
                 /* @__PURE__ */ jsx(Icon, { name: t.icon }),
-                " ",
-                t.label,
+                /* @__PURE__ */ jsx("span", { className: "hidden lg:inline", children: t.label }),
                 t.id === "alerts" && unseenSells > 0 && /* @__PURE__ */ jsx("span", { className: "rounded-full bg-[#ff453a] px-1.5 text-[10px] font-bold text-white", children: unseenSells })
               ] })
             }
@@ -5994,10 +5995,10 @@ function SwingPulseApp() {
               onClick: () => isDemo ? runDemoDigest() : runDigest("manual"),
               disabled: digestState.busy || !serverOk,
               "aria-label": "המלצות Gemini",
-              className: "hidden min-h-10 min-w-10 items-center md:flex justify-center gap-1.5 rounded-xl border border-[color:var(--line-2)] px-3 py-2 text-sm hover:bg-[color:var(--tint)] disabled:opacity-40",
+              className: "hidden min-h-10 min-w-10 flex-none items-center whitespace-nowrap md:flex justify-center gap-1.5 rounded-xl border border-[color:var(--line-2)] px-3 py-2 text-sm hover:bg-[color:var(--tint)] disabled:opacity-40",
               children: [
                 /* @__PURE__ */ jsx(Icon, { name: "refresh", spin: digestState.busy }),
-                /* @__PURE__ */ jsx("span", { className: "hidden sm:inline", children: "המלצות Gemini" })
+                /* @__PURE__ */ jsx("span", { className: "hidden xl:inline", children: "המלצות Gemini" })
               ]
             }
           ),
@@ -6007,10 +6008,10 @@ function SwingPulseApp() {
               type: "button",
               onClick: () => openImport(),
               "aria-label": "ייבוא תיק",
-              className: "hidden min-h-10 min-w-10 items-center md:flex justify-center gap-1.5 rounded-xl bg-[color:var(--inverse)] px-3 py-2 text-sm font-semibold text-[color:var(--inverse-fg)]",
+              className: "hidden min-h-10 min-w-10 flex-none items-center whitespace-nowrap md:flex justify-center gap-1.5 rounded-xl bg-[color:var(--inverse)] px-3 py-2 text-sm font-semibold text-[color:var(--inverse-fg)]",
               children: [
                 /* @__PURE__ */ jsx(Icon, { name: "upload" }),
-                /* @__PURE__ */ jsx("span", { className: "hidden sm:inline", children: "ייבוא תיק" })
+                /* @__PURE__ */ jsx("span", { className: "hidden xl:inline", children: "ייבוא תיק" })
               ]
             }
           ),

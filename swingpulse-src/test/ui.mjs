@@ -36,7 +36,7 @@ if (!FAST) {
 await page.addInitScript(() => { try { localStorage.setItem('swingpulse.sandbox', '1'); localStorage.setItem('swingpulse.legal', JSON.stringify({ v: 1, at: new Date().toISOString() })); } catch (e) {} });
 const t0 = Date.now();
 await page.goto(base, { waitUntil: 'commit' });
-await page.waitForSelector('.boot', { timeout: 20000 }).catch(() => {});
+await page.waitForSelector('.boot, nav button', { timeout: 20000 }).catch(() => {});
 const skeletonAt = Date.now() - t0;
 await page.waitForSelector('nav button', { timeout: 60000 });
 const appAt = Date.now() - t0;
