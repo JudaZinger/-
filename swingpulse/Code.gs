@@ -8,7 +8,7 @@
    Secrets live in Script Properties (only the owner can read them).
    =================================================================================== */
 
-var GAS_VERSION = '6.10.0';
+var GAS_VERSION = '6.11.0';
 var DEFAULT_MODEL = 'gemini-flash-latest';
 var FALLBACK_MODELS = ['gemini-flash-lite-latest', 'gemini-2.5-flash'];
 var CELL_MAX = 45000;                 // a Sheets cell holds 50,000 characters; keep a margin
@@ -31,6 +31,10 @@ function doGet() {
 var RPC = {
   health: function () { return apiHealth(); },
   getState: function () { return readState_(); },
+  // first paint in one round trip instead of three (health, then state, then the demo book)
+  boot: function (mode) { return { health: apiHealth(), state: readState_(), demo: mode === 'demo' ? bootDemo_() : null }; },
+  rum: function (sample) { return saveRum_(sample); },
+  rumSummary: function () { return rumSummary_(); },
   exportData: function () { return { exportedAt: new Date().toISOString(), state: readState_(), demo: readDemo_() }; },
   putState: function (patch) { return setState_(patch || {}); },
   quotes: function (tickers) { return quotesWithFx_(tickers || []); },
@@ -342,6 +346,15 @@ function getQuotes_(tickers) {
   var list = [];
   tickers.forEach(function (t) { t = String(t).trim().toUpperCase(); if (t && list.indexOf(t) < 0) list.push(t); });
   var quotes = {}, failed = [], reqs = [], idx = [];
+  // a quote fetched in the last 45 seconds is reused (CacheService: the shared in-memory cache Apps Script has, in place of Redis)
+  var qcache = null, hits = {};
+  try { qcache = CacheService.getScriptCache(); hits = qcache.getAll(list.map(function (t) { return 'q1:' + t; })) || {}; } catch (e) { qcache = null; }
+  list = list.filter(function (t) {
+    var h = hits['q1:' + t];
+    if (!h) return true;
+    try { quotes[t] = JSON.parse(h); return false; } catch (e) { return true; }
+  });
+  var fresh = {};
   list.forEach(function (t) {
     var sym = toYahoo(t);
     if (!sym) { failed.push({ ticker: t, reason: /[^\x20-\x7E]/.test(t) ? 'אין סימול בורסה' : 'לא נסחר (זכות/CVR)' }); return; }
@@ -358,6 +371,7 @@ function getQuotes_(tickers) {
     try {
       if (!res || res.getResponseCode() !== 200) throw new Error('HTTP ' + (res ? res.getResponseCode() : 'fail'));
       quotes[t] = Object.assign({ symbol: toYahoo(t), source: 'yahoo' }, parseChart(JSON.parse(res.getContentText())));
+      fresh['q1:' + t] = JSON.stringify(quotes[t]);
     } catch (e) { retry.push(t); }
   });
   // fallback for whatever Yahoo refused: Stooq's latest quote (no moving averages). US listings only:
@@ -390,6 +404,7 @@ function getQuotes_(tickers) {
       } catch (e) { failed.push({ ticker: t, reason: 'אין מחיר (Yahoo ו-Stooq)' }); }
     });
   }
+  if (qcache && Object.keys(fresh).length) { try { qcache.putAll(fresh, 45); } catch (e) { /* too big: skip */ } }
   return { quotes: quotes, failed: failed, at: new Date().toISOString() };
 }
 
@@ -2926,3 +2941,47 @@ var parseFlexSend = __flex.parseFlexSend;
 var flexPending = __flex.flexPending;
 var parseFlexStatement = __flex.parseFlexStatement;
 
+
+
+/* ---------- speed: one-call boot and real-user measurements ---------- */
+function bootDemo_() {
+  try { return RPC.getDemo(); } catch (e) { return null; }
+}
+/** Real User Monitoring: one row per page load in a hidden sheet (kept out of the state, so it never slows getState). */
+var RUM_COLS_ = ['at', 'v', 'net', 'mem', 'cpu', 'ttfb', 'fcp', 'lcp', 'inp', 'cls', 'load', 'firstData', 'rpc'];
+function rumSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName('_rum');
+  if (!sh) { sh = ss.insertSheet('_rum'); sh.hideSheet(); sh.appendRow(RUM_COLS_); }
+  return sh;
+}
+function saveRum_(sample) {
+  if (!sample || typeof sample !== 'object') return false;
+  var num = function (v) { v = Number(v); return isFinite(v) && v >= 0 && v < 6e5 ? Math.round(v) : ''; };
+  var rpc = (Array.isArray(sample.rpc) ? sample.rpc : []).slice(0, 12).map(function (r) { return String(r.fn || '').slice(0, 20) + ':' + num(r.ms); }).join(' ');
+  var sh = rumSheet_();
+  sh.appendRow([new Date().toISOString(), String(sample.v || '').slice(0, 20), String(sample.net || '').slice(0, 12), num(sample.mem), num(sample.cpu),
+    num(sample.ttfb), num(sample.fcp), num(sample.lcp), num(sample.inp), sample.cls != null && isFinite(sample.cls) ? Math.round(Number(sample.cls) * 1000) / 1000 : '',
+    num(sample.load), num(sample.firstData), rpc]);
+  var n = sh.getLastRow();
+  if (n > 600) sh.deleteRows(2, n - 500);          // keep the newest ~500
+  return true;
+}
+/** Medians and 75th percentiles of the newest page loads. */
+function rumSummary_() {
+  var sh = rumSheet_(), n = sh.getLastRow();
+  if (n < 2) return { n: 0 };
+  var rows = sh.getRange(Math.max(2, n - 199), 1, Math.min(200, n - 1), RUM_COLS_.length).getValues();
+  return rumStats(rows.map(function (r) { var o = {}; RUM_COLS_.forEach(function (k, i) { o[k] = r[i]; }); return o; }));
+}
+/** Pure: summary of samples ({ttfb, fcp, lcp, inp, cls, load, firstData, rpc:'fn:ms …'}). */
+function rumStats(samples) {
+  var pick = function (k) { return samples.map(function (s) { return Number(s[k]); }).filter(function (v) { return isFinite(v) && v > 0 || (k === 'cls' && v === 0); }).sort(function (a, b) { return a - b; }); };
+  var q = function (arr, p) { return arr.length ? arr[Math.min(arr.length - 1, Math.floor(arr.length * p))] : null; };
+  var out = { n: samples.length, since: samples.length ? samples[0].at : null };
+  ['ttfb', 'fcp', 'lcp', 'inp', 'cls', 'load', 'firstData'].forEach(function (k) { var a = pick(k); out[k] = { p50: q(a, 0.5), p75: q(a, 0.75) }; });
+  var byFn = {};
+  samples.forEach(function (s) { String(s.rpc || '').split(' ').forEach(function (x) { var m = x.match(/^([\w]+):(\d+)$/); if (m) (byFn[m[1]] = byFn[m[1]] || []).push(Number(m[2])); }); });
+  out.rpc = Object.keys(byFn).map(function (fn) { var a = byFn[fn].sort(function (x, y) { return x - y; }); return { fn: fn, n: a.length, p50: q(a, 0.5), p75: q(a, 0.75) }; }).sort(function (a, b) { return b.p50 - a.p50; }).slice(0, 10);
+  return out;
+}

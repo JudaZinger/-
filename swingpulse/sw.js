@@ -1,7 +1,41 @@
 // SwingPulse service worker: shows a banner for each push (pushes carry no payload; the text is fetched).
 const CONFIG_URL = './sp-config.json';
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', e => e.waitUntil((async () => {
+  for (const k of await caches.keys()) if (k.startsWith('sp-shell-') && k !== SHELL) await caches.delete(k);
+  await self.clients.claim();
+})()));
+
+/* ---------- speed: the app shell comes from the phone, not the network ----------
+   app/* files have a content hash in their name, so a cached copy is always right (cache-first).
+   The page itself is served from cache at once and refreshed in the background (stale-while-revalidate);
+   the app's own update check then offers the new version. Fonts are cached the same way.
+   Server calls (Apps Script, Supabase) are never cached here. */
+const SHELL = 'sp-shell-v1';
+self.addEventListener('fetch', event => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  const sameOrigin = url.origin === self.location.origin;
+  const font = /^https:\/\/fonts\.(googleapis|gstatic)\.com$/.test(url.origin);
+  if (!sameOrigin && !font) return;
+  if (sameOrigin && url.search && !/\/app\//.test(url.pathname)) return;          // update checks (?_=…) go to the network
+  if (sameOrigin && !url.pathname.startsWith(new URL('./', self.registration.scope).pathname)) return;
+  if (sameOrigin && /\/app\/.+\.(js|css)$/.test(url.pathname)) {
+    event.respondWith(caches.open(SHELL).then(async c => (await c.match(req)) || fetch(req).then(r => { if (r.ok) c.put(req, r.clone()); return r; })));
+    return;
+  }
+  const isPage = req.mode === 'navigate';
+  if (!isPage && !font && !/\.(png|webp|webmanifest|html)$/.test(url.pathname)) return;
+  event.respondWith(caches.open(SHELL).then(async c => {
+    const root = new URL('./', self.registration.scope);
+    const key = isPage && (url.pathname === root.pathname || url.pathname === root.pathname + 'index.html') ? root.href : req;
+    const hit = await c.match(key);
+    const net = fetch(req).then(r => { if (r.ok && (r.type === 'basic' || r.type === 'cors')) c.put(key, r.clone()); return r; });
+    if (hit) { event.waitUntil(net.catch(() => {})); return hit; }
+    return net;
+  }));
+});
 
 async function latest() {
   try {

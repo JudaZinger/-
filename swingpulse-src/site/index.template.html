@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://s3.tradingview.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://script.google.com https://script.googleusercontent.com https://*.supabase.co https://fonts.googleapis.com https://fonts.gstatic.com; frame-src https://*.tradingview.com https://www.tradingview-widget.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0A0D12">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>SwingPulse · פולס מסחר</title>
+<!-- SwingPulse.js?v={{VERSION}} (version marker read by the app's update check) -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<!-- connections the app will need, opened while the page is still parsing -->
+<link rel="preconnect" href="https://script.google.com">
+<link rel="preconnect" href="https://script.googleusercontent.com">
+<link rel="preconnect" href="https://vndknhfqujitdvczzdii.supabase.co" crossorigin>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="{{CSS}}">
+{{PRELOAD}}
+<!-- the font never blocks the first paint: it is fetched in the background and swapped in -->
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"></noscript>
+<script>window.SP_API = "https://script.google.com/macros/s/AKfycbxZVFqaF-bRrp1TaDvn5cy4vGzry2gjhZFwGbZMfbMQE1V7W6uAfhplbkW-CEF86ieotA/exec"; window.SP_SUPABASE = { url: "https://vndknhfqujitdvczzdii.supabase.co", anonKey: "sb_publishable_DFN5O0q_mePGa_dmTpVCkw_MPu_PRW2" };</script>
+<script>try{var t=localStorage.getItem("swingpulse.theme");t=t==="light"?"light":"dark";document.documentElement.dataset.theme=t;document.querySelector('meta[name="theme-color"]').setAttribute("content",t==="light"?"#F8FAFC":"#0A0D12")}catch(e){}</script>
+<style>
+html,body{margin:0;background:#0A0D12;font-family:Heebo,system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
+html[data-theme=light],html[data-theme=light] body{background:#F8FAFC}
+/* skeleton shown before any script runs; React replaces it on its first render */
+.boot{max-width:72rem;margin:0 auto;padding:4.5rem 1rem 1rem;display:flex;flex-direction:column;gap:1rem}
+.boot i{display:block;border-radius:1.5rem;background:#121721;border:1px solid rgba(255,255,255,.08);overflow:hidden;position:relative}
+.boot i::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.06),transparent);transform:translateX(100%);animation:boot 1.3s linear infinite}
+html[data-theme=light] .boot i{background:#fff;border-color:rgba(15,23,42,.08)}
+html[data-theme=light] .boot i::after{background:linear-gradient(90deg,transparent,rgba(15,23,42,.05),transparent)}
+.boot .bar{position:fixed;top:0;inset-inline:0;height:3.5rem;border-radius:0;border-width:0 0 1px;display:flex;align-items:center;padding:0 1rem;box-sizing:border-box}
+.boot .bar b{font-weight:700;font-size:1rem;color:#94a3b8;letter-spacing:.01em}
+@keyframes boot{to{transform:translateX(-100%)}}
+@media (prefers-reduced-motion:reduce){.boot i::after{animation:none}}
+</style>
+</head>
+<body>
+<div id="root"><div class="boot" aria-busy="true" aria-label="טוען"><i class="bar"><b>SwingPulse</b></i><i style="height:3rem"></i><i style="height:9rem"></i><i style="height:5.5rem"></i><i style="height:5.5rem"></i><i style="height:5.5rem"></i></div></div>
+<script type="module" src="{{ENTRY}}"></script>
+<script>
+// cache the app shell on this phone (instant repeat visits, works on a bad connection); registered after load so it never competes with the first paint
+if ("serviceWorker" in navigator) addEventListener("load", function () { setTimeout(function () { navigator.serviceWorker.register("./sw.js").catch(function () {}); }, 1500); });
+</script>
+</body>
+</html>
