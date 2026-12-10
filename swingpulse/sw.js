@@ -31,7 +31,9 @@ self.addEventListener('fetch', event => {
     const root = new URL('./', self.registration.scope);
     const key = isPage && (url.pathname === root.pathname || url.pathname === root.pathname + 'index.html') ? root.href : req;
     const hit = await c.match(key);
-    const net = fetch(req).then(r => { if (r.ok && (r.type === 'basic' || r.type === 'cors')) c.put(key, r.clone()); return r; });
+    // revalidate with the server (ETag), not with the browser's 10-minute HTTP cache, so a new version is picked up at once
+    const fresh = sameOrigin ? new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' }) : req;
+    const net = fetch(fresh).then(r => { if (r.ok && (r.type === 'basic' || r.type === 'cors')) c.put(key, r.clone()); return r; });
     if (hit) { event.waitUntil(net.catch(() => {})); return hit; }
     return net;
   }));
